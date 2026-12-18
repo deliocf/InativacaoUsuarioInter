@@ -22,6 +22,8 @@ public sealed class ValidacaoConfiguracaoTests
         ["SharePointFolder:FolderPathCondominio"] = Path.Combine(Raiz, "Condominio"),
         ["ConnectionString:WAccess"] = $"Server=srv;Database=W_ACCESS;User ID=waccess;Password={Senha};",
         ["Processamento:DiretorioEstado"] = Path.Combine(Raiz, "estado"),
+        ["APICondominio:BaseUrl"] = "https://api.condominio.exemplo",
+        ["APICondominio:Token"] = "token-de-teste-da-validacao",
     };
 
     private static string? Validar(Dictionary<string, string?> valores)
@@ -115,7 +117,7 @@ public sealed class ValidacaoConfiguracaoTests
     public void Caminho_relativo_eh_rejeitado()
     {
         var valores = Valida();
-        valores["SharePointFolder:FolderPathCondominio"] = "Files\\Condominio";
+        valores["SharePointFolder:FolderPathInter"] = "Files\\Inter";
 
         Assert.Contains("caminho absoluto", Validar(valores), StringComparison.Ordinal);
     }

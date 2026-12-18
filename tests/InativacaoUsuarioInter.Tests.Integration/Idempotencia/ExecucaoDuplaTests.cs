@@ -33,6 +33,12 @@ public sealed class ExecucaoDuplaTests(SqlServerFixture sql)
             }
         }
 
+        // Feature 003: o que o Condomínio recebeu está no InputFolder da APICondominio.
+        foreach (var arquivo in cenario.ApiObrigatoria.ArquivosEntrada())
+        {
+            partes.Add($"api/{arquivo}={await HashConteudo.CalcularArquivoAsync(Path.Combine(cenario.ApiObrigatoria.InputFolder, arquivo), ct)}");
+        }
+
         partes.AddRange((await cenario.Banco.ObterSnapshotAsync(ct)).Select(l => $"db:{l.Key}={l.Value}"));
         partes.Add($"historico={await cenario.Banco.ContarHistoricoAsync(ct)}");
 
@@ -61,7 +67,7 @@ public sealed class ExecucaoDuplaTests(SqlServerFixture sql)
     public async Task Mesma_entrada_reprocessada_produz_estado_final_identico()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, cancelamento: ct);
         await cenario.Banco.InserirUsuarioAsync("33333333333", 1, cancelamento: ct);
         cenario.Ambiente.Depositar("misto.txt", Misto);

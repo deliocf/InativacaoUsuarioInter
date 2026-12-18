@@ -11,6 +11,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\InativacaoUsuarioInter.Service\InativacaoUsuarioInter.Service.csproj" />
+    <!-- Feature 003: APICondominio real em Kestrel para os testes de entrega (ApiCondominioFixture). Sem WebApplicationFactory:
+         a API é composta por Aplicacao.Criar, como nos testes da própria API. -->
+    <ProjectReference Include="..\..\src\APICondominio\APICondominio.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
   <ItemGroup>

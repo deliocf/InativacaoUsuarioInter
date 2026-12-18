@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] - APICondominio</title>
+    <link rel="stylesheet" href="~/css/site.css" />
+</head>
+<body>
+    <header class="topo">
+        <span class="marca">APICondominio</span>
+        @if (User.Identity?.IsAuthenticated == true)
+        {
+            <form method="post" asp-page="/Sair" class="sair">
+                <button type="submit">Sair</button>
+            </form>
+        }
+    </header>
+    <main class="conteudo">
+        @RenderBody()
+    </main>
+</body>
+</html>

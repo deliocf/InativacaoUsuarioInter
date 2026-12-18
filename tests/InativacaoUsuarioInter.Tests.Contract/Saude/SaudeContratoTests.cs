@@ -14,7 +14,7 @@ public sealed partial class SaudeContratoTests(SqlServerFixture sql)
     public async Task Campos_e_valores_conforme_contrato_sem_dados_sensiveis()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, cancelamento: ct);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria Eduarda\r\n");
 

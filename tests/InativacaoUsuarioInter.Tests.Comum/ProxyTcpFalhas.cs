@@ -18,6 +18,8 @@ public sealed class ProxyTcpFalhas : IAsyncDisposable
     private readonly Task _laco;
     private volatile int _latenciaMs;
     private volatile bool _cortado;
+    private volatile bool _mudo;
+    private readonly ConcurrentBag<TcpClient> _retidas = [];
 
     private ProxyTcpFalhas(string hostDestino, int portaDestino)
     {
@@ -46,10 +48,26 @@ public sealed class ProxyTcpFalhas : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Derruba as conexões abertas; as novas são aceitas do lado do cliente mas nunca ligadas ao destino (o TCP completa e
+    /// nada mais chega: o handshake TLS fica parado até o timeout de conexão do cliente).
+    /// </summary>
+    public void Silenciar()
+    {
+        Cortar();
+        _cortado = false;
+        _mudo = true;
+    }
+
     public void Restaurar()
     {
         _latenciaMs = 0;
         _cortado = false;
+        _mudo = false;
+        while (_retidas.TryTake(out var retida))
+        {
+            retida.Dispose();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -57,6 +75,7 @@ public sealed class ProxyTcpFalhas : IAsyncDisposable
         await _cancelamento.CancelAsync();
         _ouvinte.Stop();
         Cortar();
+        Restaurar();
         try
         {
             await _laco;
@@ -90,6 +109,12 @@ public sealed class ProxyTcpFalhas : IAsyncDisposable
             if (_cortado)
             {
                 cliente.Close();
+                continue;
+            }
+
+            if (_mudo)
+            {
+                _retidas.Add(cliente);
                 continue;
             }
 

@@ -39,6 +39,11 @@ public sealed class AmbienteTeste : IDisposable
             ["ConnectionString:WAccess"] = conexao,
             ["Processamento:DiretorioEstado"] = DiretorioEstado,
             ["Processamento:EstabilizacaoSegundos"] = "1",
+
+            // Feature 003: o Inter entrega pela APICondominio. Sem UsarApi, aponta para um destino que derruba a conexão na
+            // hora (DestinoRecusado): a entrega fica pendente em Output, como com o Condomínio fora do ar.
+            ["APICondominio:BaseUrl"] = DestinoRecusado.BaseUrl,
+            ["APICondominio:Token"] = "token-de-teste-sem-api",
         };
         foreach (var dependencia in new[] { "WAccess", "Arquivos", "Replicacao" })
         {
@@ -72,6 +77,26 @@ public sealed class AmbienteTeste : IDisposable
     public FakeTimeProvider? Relogio { get; set; }
 
     public static AmbienteTeste Criar(string conexaoWAccess, string instancia = "Inter") => new(conexaoWAccess, instancia);
+
+    /// <summary>
+    /// Aponta o Inter para a APICondominio real de <paramref name="api"/>: endereço, token e o certificado de teste aceito
+    /// (chave lida só no ambiente <c>Testing</c>). Os timeouts curtos de <c>Resiliencia:Replicacao</c> já estão definidos.
+    /// </summary>
+    public AmbienteTeste UsarApi(ApiCondominioFixture api)
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        Configuracao["APICondominio:BaseUrl"] = api.BaseUrl.ToString();
+        Configuracao["APICondominio:Token"] = api.Token;
+        Configuracao["APICondominio:CertificadoTesteThumbprint"] = ApiCondominioFixture.Thumbprint;
+        return this;
+    }
+
+    /// <summary>Aponta o Inter para outro endereço (ex.: o <see cref="ProxyTcpFalhas"/> na frente da API), mantendo o token.</summary>
+    public AmbienteTeste UsarEnderecoApi(string baseUrl)
+    {
+        Configuracao["APICondominio:BaseUrl"] = baseUrl;
+        return this;
+    }
 
     /// <summary>Cria um relógio simulado iniciado no instante atual (para não invalidar datas de arquivo).</summary>
     public FakeTimeProvider UsarRelogioSimulado()

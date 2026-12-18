@@ -1,5 +1,6 @@
 using InativacaoUsuarioInter.Service.Arquivos;
 using InativacaoUsuarioInter.Service.Inativacao;
+using InativacaoUsuarioInter.Service.Replicacao;
 using Polly.CircuitBreaker;
 using Polly.Timeout;
 
@@ -20,6 +21,14 @@ internal static class ClassificadorErros
             TimeoutRejectedException or TimeoutException => new(ClasseErro.Transitoria, CategoriaErro.Timeout),
             BrokenCircuitException => new(ClasseErro.Transitoria, CategoriaErro.Conexao),
             OperationCanceledException => new(ClasseErro.Transitoria, CategoriaErro.Timeout),
+
+            // APICondominio (feature 003, contracts/entrega-inter.md): timeout de conexão, conexão recusada ou cortada e 5xx
+            // são transitórios; 503 indica a API fora do ar.
+            HttpRequestException { InnerException: TimeoutException or OperationCanceledException } =>
+                new(ClasseErro.Transitoria, CategoriaErro.Timeout),
+            HttpRequestException => new(ClasseErro.Transitoria, CategoriaErro.Conexao),
+            ApiCondominioTransitoriaException { StatusCode: 503 } => new(ClasseErro.Transitoria, CategoriaErro.Conexao),
+            ApiCondominioTransitoriaException => new(ClasseErro.Transitoria, CategoriaErro.Desconhecida),
             _ => ClassificadorErrosSql.Classificar(excecao)
                  ?? ClassificadorErrosIO.Classificar(excecao)
                  ?? ClassificarInterna(excecao),

@@ -1,11 +1,13 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="APICondominio/APICondominio.csproj" />
     <Project Path="InativacaoUsuarioInter.Service/InativacaoUsuarioInter.Service.csproj" />
     <Project Path="InativacaoUsuarioInter.Setup/InativacaoUsuarioInter.Setup.vdproj" Type="Installer">
       <Build Solution="Release|*" />
     </Project>
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="../tests/APICondominio.Tests/APICondominio.Tests.csproj" />
     <Project Path="../tests/InativacaoUsuarioInter.Tests.Comum/InativacaoUsuarioInter.Tests.Comum.csproj" />
     <Project Path="../tests/InativacaoUsuarioInter.Tests.Unit/InativacaoUsuarioInter.Tests.Unit.csproj" />
     <Project Path="../tests/InativacaoUsuarioInter.Tests.Contract/InativacaoUsuarioInter.Tests.Contract.csproj" />

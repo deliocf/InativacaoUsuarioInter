@@ -24,7 +24,7 @@ public sealed partial class EstruturaTests
         using var ambiente = AmbienteTeste.Criar("Server=nao-usado");
 
         Assert.Equal(["Fail", "Input", "Logs", "Output", "Processed"], await GarantirAsync(ambiente));
-        Assert.False(Directory.Exists(ambiente.RaizCondominio), "A pasta de entrega é criada só na entrega (FR-002a).");
+        Assert.False(Directory.Exists(ambiente.RaizCondominio), "O Inter não cria pastas no Condomínio: a entrega é pela APICondominio (feature 003).");
     }
 
     [Fact]

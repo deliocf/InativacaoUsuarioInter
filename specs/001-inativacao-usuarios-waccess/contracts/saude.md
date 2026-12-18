@@ -3,6 +3,8 @@
 **Origem**: FR-040, FR-042; constituição ("Health"); [research.md R-13](../research.md).
 **Teste de contrato**: `tests/InativacaoUsuarioInter.Tests.Contract/Saude/*`.
 
+> **Feature 003**: a dependência `pasta-replicacao` passou a se chamar **`api-condominio`** (circuito, indisponibilidade, métricas e logs), porque o Inter agora entrega pela APICondominio ([`specs/003-api-condominio/contracts/entrega-inter.md`](../../003-api-condominio/contracts/entrega-inter.md)). No `saude.json` a chave continua `dependencias.replicacao` (versão 1 do documento, sem mudança de formato); no Inter ela reflete a sonda `GET {APICondominio:BaseUrl}/saude`.
+
 **Caminho**: `<Processamento:DiretorioEstado>/saude.json`. É regravado de forma atômica (`.tmp` + rename) no início e no fim de cada ciclo e na partida.
 
 ```json

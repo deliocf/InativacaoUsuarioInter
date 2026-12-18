@@ -13,10 +13,11 @@ public sealed class Cenario : IAsyncDisposable
 {
     private readonly Action<IServiceCollection>? _ajustarServicos;
 
-    private Cenario(BancoTeste banco, AmbienteTeste ambiente, Action<IServiceCollection>? ajustarServicos)
+    private Cenario(BancoTeste banco, AmbienteTeste ambiente, Action<IServiceCollection>? ajustarServicos, ApiCondominioFixture? api)
     {
         Banco = banco;
         Ambiente = ambiente;
+        Api = api;
         _ajustarServicos = ajustarServicos;
         Servicos = ambiente.CriarServicos(ajustarServicos);
     }
@@ -27,19 +28,36 @@ public sealed class Cenario : IAsyncDisposable
 
     public ServiceProvider Servicos { get; private set; }
 
+    /// <summary>APICondominio real usada pelo Inter (feature 003), quando o cenário foi criado com <c>comApi</c>.</summary>
+    public ApiCondominioFixture? Api { get; }
+
+    /// <summary>A API do cenário (falha se o cenário foi criado sem ela).</summary>
+    public ApiCondominioFixture ApiObrigatoria => Api ?? throw new InvalidOperationException("Cenário criado sem comApi.");
+
     public static async Task<Cenario> CriarAsync(
         SqlServerFixture sql,
         string instancia = "Inter",
         Action<AmbienteTeste>? ajustarAmbiente = null,
         Action<IServiceCollection>? ajustarServicos = null,
         Func<BancoTeste, string>? conexao = null,
-        CancellationToken cancelamento = default)
+        CancellationToken cancelamento = default,
+        bool comApi = false,
+        Func<AmbienteTeste, string>? inputFolderApi = null,
+        IReadOnlyDictionary<string, string?>? configuracaoApi = null)
     {
         ArgumentNullException.ThrowIfNull(sql);
         var banco = await sql.CriarBancoAsync(cancelamento);
         var ambiente = AmbienteTeste.Criar(conexao?.Invoke(banco) ?? banco.StringConexao, instancia);
+        ApiCondominioFixture? api = null;
+        if (comApi)
+        {
+            // Feature 003: o Inter entrega pela APICondominio real; a configuração é lida ao montar os serviços.
+            api = await ApiCondominioFixture.IniciarAsync(inputFolderApi?.Invoke(ambiente), configuracaoApi, cancelamento);
+            ambiente.UsarApi(api);
+        }
+
         ajustarAmbiente?.Invoke(ambiente);
-        return new Cenario(banco, ambiente, ajustarServicos);
+        return new Cenario(banco, ambiente, ajustarServicos, api);
     }
 
     public T Obter<T>()
@@ -59,6 +77,11 @@ public sealed class Cenario : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await Servicos.DisposeAsync();
+        if (Api is not null)
+        {
+            await Api.DisposeAsync();
+        }
+
         Ambiente.Dispose();
     }
 }

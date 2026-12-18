@@ -6,29 +6,36 @@ using InativacaoUsuarioInter.Service.Estado;
 using InativacaoUsuarioInter.Service.Resiliencia;
 using InativacaoUsuarioInter.Service.Telemetria;
 using Microsoft.Extensions.Logging;
+using Polly.CircuitBreaker;
 
 namespace InativacaoUsuarioInter.Service.Replicacao;
 
-/// <summary>Entrega Inter → Condomínio (feature 002, FR-006–FR-011, specs/002-ajustes-pastas-fluxo/contracts/replicacao.md).</summary>
+/// <summary>
+/// Entrega Inter → Condomínio pela APICondominio (feature 003, specs/003-api-condominio/contracts/entrega-inter.md; fila,
+/// reconciliação e limpeza como na feature 002).
+/// </summary>
 public interface IServicoReplicacao
 {
     Task EntregarPendentesAsync(CancellationToken cancelamento);
 }
 
 /// <summary>
-/// Esvazia a fila <c>{FolderPathInter}/Output</c>: reconcilia os arquivos da fila com o diário pelo hash
-/// (research R-04) e entrega cada pendente em <c>{FolderPathCondominio}/Input</c> com visibilidade atômica
-/// (<c>.tmp</c> → hash conferido → rename → <c>Entregue</c> durável), sempre com o nome original e sem arquivo
-/// <c>.traceparent</c> (bug nome-original-sem-trace). Se o Condomínio ainda tiver um arquivo com esse nome e outro
-/// conteúdo, a entrega espera na fila. Depois de <c>Entregue</c>, o arquivo sai de <c>Output</c> (ou vai para
-/// <c>Processed</c>, se for herdado da versão anterior, FR-004a). Falha do destino é transitória: o arquivo fica na
-/// fila para o próximo ciclo (FR-002a).
+/// Esvazia a fila <c>{FolderPathInter}/Output</c>: reconcilia os arquivos da fila com o diário pelo hash (research R-04)
+/// e envia cada pendente à APICondominio (<c>POST …/api/arquivos</c>, contracts/entrega-inter.md) com o nome original.
+/// A gravação atômica e a idempotência são da API: 201 ou 200 → <c>Entregue</c> durável, e só então o arquivo sai de
+/// <c>Output</c> (ou vai para <c>Processed</c>, se for herdado da versão anterior, FR-004a). 409 (o Condomínio ainda tem
+/// outro conteúdo com esse nome) espera na fila. Timeout, conexão e 5xx são transitórios (pipeline <c>api-condominio</c>);
+/// 400/413/conteúdo inválido reagendam o arquivo, 429 respeita o <c>Retry-After</c> e 401 suspende a fila com uma sonda
+/// (<see cref="AgendaReenvio"/>, só em memória); todos ficam em <c>entrega.ultima_falha</c>. O Inter não grava nada
+/// no servidor do Condomínio e não envia <c>traceparent</c>: o contexto fica só no diário (<c>entrega.traceparent</c>).
 /// </summary>
 internal sealed partial class ServicoReplicacao(
     ConfiguracaoServico configuracao,
     IPoliticaFluxo politica,
     IArmazenamentoEstado estado,
     ProvedorPipelines pipelines,
+    IClienteApiCondominio clienteApi,
+    AgendaReenvio agenda,
     EstadoDependenciasCiclo dependencias,
     IPontoFalha pontoFalha,
     TimeProvider relogio,
@@ -37,8 +44,14 @@ internal sealed partial class ServicoReplicacao(
     /// <summary>Quantos hashes de <c>Output</c> foram calculados na última reconciliação (os demais vieram do cache, T098).</summary>
     public int HashesCalculadosNoUltimoCiclo { get; private set; }
 
-    /// <summary>Motivo gravado em <c>entrega.ultima_falha</c> quando o nome ainda está ocupado no Condomínio.</summary>
+    /// <summary>Motivo gravado em <c>entrega.ultima_falha</c> quando o nome ainda está ocupado no Condomínio (409).</summary>
     public const string DestinoOcupado = "DestinoOcupado";
+
+    /// <summary>Motivo gravado quando o arquivo da fila não é UTF-8 válido (nada é enviado).</summary>
+    public const string ConteudoInvalido = "ConteudoInvalido";
+
+    /// <summary>Motivo gravado em um 429.</summary>
+    public const string Adiada429 = "Adiada429";
 
     public async Task EntregarPendentesAsync(CancellationToken cancelamento)
     {
@@ -67,6 +80,12 @@ internal sealed partial class ServicoReplicacao(
                 return;
             }
 
+            // Agenda de reenvio (US3): recusas e adiamentos esperam; com a fila suspensa por 401, só a sonda passa.
+            if (!agenda.Elegivel(entrega.Hash, entrega.NomeOutput))
+            {
+                continue;
+            }
+
             var origem = Path.Combine(saida, entrega.NomeOutput);
             if (!File.Exists(origem) && !await RestaurarNaFilaAsync(origem, entrega.Hash, cancelamento))
             {
@@ -74,41 +93,88 @@ internal sealed partial class ServicoReplicacao(
                 continue;
             }
 
-            using var atividade = Instrumentacao.Iniciar("replicacao.copiar", configuracao.Instancia.ToString(), ActivityKind.Producer);
-            atividade?.SetTag(Instrumentacao.Atributos.Arquivo, entrega.NomeOutput);
-            atividade?.SetTag(Instrumentacao.Atributos.ChaveIdempotencia, entrega.Hash);
-            atividade?.SetTag(Instrumentacao.Atributos.Tentativa, entrega.Tentativas + 1);
+            byte[] conteudo;
             try
             {
-                var (ocupado, nomeDestino, traceparent) = await pipelines.ExecutarAsync(
-                    Dependencias.Replicacao,
-                    ct => new ValueTask<ResultadoCopia>(CopiarAsync(origem, entrega, ct)),
-                    orcamento,
-                    cancelamento);
-                if (ocupado)
-                {
-                    // O Condomínio ainda não consumiu o arquivo anterior com o mesmo nome: não renomeia nem sobrescreve,
-                    // tenta de novo no próximo ciclo. Não é indisponibilidade do destino (as demais entregas seguem).
-                    await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, DestinoOcupado, cancelamento);
-                    atividade?.SetTag(Instrumentacao.Atributos.Resultado, "transitoria");
-                    atividade?.SetTag(Instrumentacao.Atributos.StatusDetalhado, DestinoOcupado);
-                    LogDestinoOcupado(logger, entrega.NomeOutput, nomeDestino);
-                    continue;
-                }
-
-                await estado.RegistrarEntregaAsync(entrega.Hash, entrega.NomeOutput, nomeDestino, traceparent, relogio.GetUtcNow(), cancelamento);
-                atividade?.SetTag(Instrumentacao.Atributos.Resultado, "sucesso");
-                LogEntregue(logger, entrega.NomeOutput, nomeDestino);
+                conteudo = await pipelines.ExecutarAsync(
+                    Dependencias.PastaLocal, ct => new ValueTask<byte[]>(File.ReadAllBytesAsync(origem, ct)), orcamento, cancelamento);
             }
             catch (Exception excecao) when (ClassificadorErros.Capturavel(excecao, cancelamento))
             {
-                var erro = pipelines.Classificar(Dependencias.Replicacao, excecao);
+                dependencias.MarcarIndisponivel(Dependencias.PastaLocal, pipelines.Classificar(Dependencias.PastaLocal, excecao), relogio.GetUtcNow());
+                return;
+            }
+
+            // Nome original, nunca renomeado (bug nome-original-sem-trace). Entregas antigas não guardavam o nome de destino.
+            var nome = entrega.NomeDestino ?? entrega.NomeOutput;
+            var tentativa = entrega.Tentativas + 1;
+            using var atividade = Instrumentacao.Iniciar("replicacao.enviar", configuracao.Instancia.ToString(), ActivityKind.Client);
+            atividade?.SetTag(Instrumentacao.Atributos.Arquivo, entrega.NomeOutput);
+            atividade?.SetTag(Instrumentacao.Atributos.ChaveIdempotencia, entrega.Hash);
+            atividade?.SetTag(Instrumentacao.Atributos.Tentativa, tentativa);
+            ResultadoEnvio resultado;
+            Exception? falhaTentativa = null;
+            try
+            {
+                resultado = await pipelines.ExecutarAsync(
+                    Dependencias.Replicacao,
+                    async ct =>
+                    {
+                        try
+                        {
+                            return await clienteApi.EnviarAsync(nome, conteudo, ct);
+                        }
+                        catch (Exception falha) when (falha is not OperationCanceledException || !cancelamento.IsCancellationRequested)
+                        {
+                            falhaTentativa = falha;
+                            throw;
+                        }
+                    },
+                    orcamento,
+                    cancelamento);
+            }
+            catch (Exception excecao) when (ClassificadorErros.Capturavel(excecao, cancelamento))
+            {
+                // Circuito aberto no meio das retentativas: o motivo é a falha da última tentativa (ex.: Http503).
+                var causa = excecao is BrokenCircuitException && falhaTentativa is not null ? falhaTentativa : excecao;
+                var erro = pipelines.Classificar(Dependencias.Replicacao, causa);
+                var http = causa as ApiCondominioTransitoriaException;
+                var falha = http?.UltimaFalha ?? erro.Categoria.ToString();
                 dependencias.MarcarIndisponivel(Dependencias.Replicacao, erro, relogio.GetUtcNow());
-                await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, erro.Categoria.ToString(), cancelamento);
-                atividade?.SetTag(Instrumentacao.Atributos.Resultado, "transitoria");
-                LogFalhaEntrega(logger, entrega.NomeOutput, erro.Categoria);
+                await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, falha, cancelamento);
+                Marcar(atividade, "transitoria", falha, http?.StatusCode);
+                LogTentativa(logger, LogLevel.Warning, entrega.NomeOutput, falha, tentativa, ClienteApiCondominio.Descrever(http?.StatusCode), http?.Correlacao ?? "-");
                 continue;
             }
+
+            if (resultado.Tipo != TipoResultadoEnvio.Entregue)
+            {
+                // Resposta tratada sem entrega: não é indisponibilidade da API (nunca marca a dependência indisponível).
+                var falha = UltimaFalha(resultado);
+                await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, falha, cancelamento);
+                Agendar(entrega, resultado);
+                Marcar(atividade, resultado.Tipo == TipoResultadoEnvio.DestinoOcupado ? "transitoria" : "definitiva", falha, resultado.CodigoHttp);
+                LogTentativa(
+                    logger,
+                    resultado.Tipo == TipoResultadoEnvio.DestinoOcupado ? LogLevel.Information : LogLevel.Warning,
+                    entrega.NomeOutput,
+                    falha,
+                    tentativa,
+                    ClienteApiCondominio.Descrever(resultado.CodigoHttp),
+                    resultado.Correlacao ?? "-");
+                continue;
+            }
+
+            // A API já tem o arquivo (201 criado, 200 idêntico): registra Entregue de forma durável. O token foi aceito:
+            // se a fila estava suspensa por 401, esta era a sonda e as demais voltam neste mesmo ciclo.
+            agenda.RegistrarSucesso(entrega.Hash, entrega.NomeOutput);
+            agenda.LiberarDependencia();
+            pontoFalha.Atingido(PontoFalha.AposEnvioApi);
+            var traceparent = Activity.Current?.IdFormat == ActivityIdFormat.W3C ? Activity.Current.Id : null;
+            await estado.RegistrarEntregaAsync(entrega.Hash, entrega.NomeOutput, nome, traceparent, relogio.GetUtcNow(), cancelamento);
+            Marcar(atividade, "sucesso", "Entregue", resultado.CodigoHttp);
+            LogTentativa(
+                logger, LogLevel.Information, entrega.NomeOutput, "Entregue", tentativa, ClienteApiCondominio.Descrever(resultado.CodigoHttp), resultado.Correlacao ?? "-");
 
             // Entregue de forma durável: só agora sai da fila (FR-008). Falha aqui é retomada na próxima reconciliação.
             pontoFalha.Atingido(PontoFalha.AposRegistrarEntregue);
@@ -258,53 +324,50 @@ internal sealed partial class ServicoReplicacao(
         }
     }
 
-    private async Task<ResultadoCopia> CopiarAsync(string origem, EntregaPendente entrega, CancellationToken cancelamento)
+    /// <summary>Aplica a agenda de reenvio a uma resposta tratada sem entrega (contracts/entrega-inter.md).</summary>
+    private void Agendar(EntregaPendente entrega, ResultadoEnvio resultado)
     {
-        // Criada aqui, dentro do pipeline de replicação: indisponibilidade do Condomínio não interrompe o ciclo (FR-002a).
-        var pastaDestino = Path.Combine(configuracao.RaizCondominio, NomesPastas.Input);
-        Directory.CreateDirectory(pastaDestino);
-
-        // Nome original, nunca renomeado (bug nome-original-sem-trace). Entregas antigas não guardavam o nome de destino.
-        var nome = entrega.NomeDestino ?? entrega.NomeOutput;
-        var final = Path.Combine(pastaDestino, nome);
-        if (File.Exists(final))
+        switch (resultado.Tipo)
         {
-            return await HashConteudo.CalcularArquivoAsync(final, cancelamento) == entrega.Hash
-                ? new ResultadoCopia(false, nome, null)
-                : new ResultadoCopia(true, nome, null);
+            case TipoResultadoEnvio.Recusada when resultado.CodigoHttp == 401:
+                // Token recusado: vale para a fila inteira; uma sonda por intervalo (nunca leva a API a responder 429).
+                agenda.SuspenderDependencia();
+                break;
+            case TipoResultadoEnvio.Recusada:
+                agenda.RegistrarRecusa(entrega.Hash, entrega.NomeOutput);
+                agenda.LiberarDependencia();
+                break;
+            case TipoResultadoEnvio.ConteudoInvalido:
+                agenda.RegistrarRecusa(entrega.Hash, entrega.NomeOutput);
+                break;
+            case TipoResultadoEnvio.Adiada:
+                agenda.RegistrarAdiamento(entrega.Hash, entrega.NomeOutput, resultado.RetryAfter);
+                break;
+            case TipoResultadoEnvio.DestinoOcupado:
+                // 409: tenta de novo no próximo ciclo (máximo 1 por ciclo); o token foi aceito.
+                agenda.LiberarDependencia();
+                break;
         }
-
-        var temporario = final + EscritorAtomico.SufixoTemporario;
-        if (File.Exists(temporario))
-        {
-            File.Delete(temporario);
-        }
-
-        await using (var leitura = new FileStream(origem, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous))
-        await using (var escrita = new FileStream(
-            temporario, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.WriteThrough))
-        {
-            await leitura.CopyToAsync(escrita, cancelamento);
-            await escrita.FlushAsync(cancelamento);
-        }
-
-        if (await HashConteudo.CalcularArquivoAsync(temporario, cancelamento) != entrega.Hash)
-        {
-            File.Delete(temporario);
-            throw new IOException($"Cópia de '{entrega.NomeOutput}' com hash divergente.");
-        }
-
-        pontoFalha.Atingido(PontoFalha.AposCopiaTemporaria);
-
-        // Sem sidecar .traceparent no Condomínio (bug nome-original-sem-trace, constituição v2.0.0, Princípio IV): o
-        // contexto fica só no diário do Inter (entrega.traceparent); o Condomínio abre uma raiz de trace própria.
-        var traceparent = Activity.Current?.IdFormat == ActivityIdFormat.W3C ? Activity.Current.Id : null;
-        File.Move(temporario, final, overwrite: false);
-        return new ResultadoCopia(false, nome, traceparent);
     }
 
-    /// <summary>Resultado da cópia: <paramref name="Ocupado"/> = o Condomínio já tem outro conteúdo com esse nome.</summary>
-    private readonly record struct ResultadoCopia(bool Ocupado, string NomeDestino, string? Traceparent);
+    /// <summary>Valor de <c>entrega.ultima_falha</c> para uma resposta tratada sem entrega.</summary>
+    internal static string UltimaFalha(ResultadoEnvio resultado) => resultado.Tipo switch
+    {
+        TipoResultadoEnvio.DestinoOcupado => DestinoOcupado,
+        TipoResultadoEnvio.Adiada => Adiada429,
+        TipoResultadoEnvio.ConteudoInvalido => ConteudoInvalido,
+        _ => FormattableString.Invariant($"Recusada{resultado.CodigoHttp}"),
+    };
+
+    private static void Marcar(Activity? atividade, string resultado, string detalhe, int? codigoHttp)
+    {
+        atividade?.SetTag(Instrumentacao.Atributos.Resultado, resultado);
+        atividade?.SetTag(Instrumentacao.Atributos.StatusDetalhado, detalhe);
+        if (codigoHttp is { } codigo)
+        {
+            atividade?.SetTag(Instrumentacao.Atributos.StatusHttp, codigo);
+        }
+    }
 
     private static async Task<bool> MesmoConteudoAsync(string caminho, string hash, CancellationToken cancelamento) =>
         File.Exists(caminho) && string.Equals(await HashConteudo.CalcularArquivoAsync(caminho, cancelamento), hash, StringComparison.Ordinal);
@@ -317,14 +380,8 @@ internal sealed partial class ServicoReplicacao(
         }
     }
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Entregue {Arquivo} ao Condomínio como {Destino}.")]
-    private static partial void LogEntregue(ILogger logger, string arquivo, string destino);
-
-    [LoggerMessage(Level = LogLevel.Information, Message = "Entrega de {Arquivo} aguarda: o Condomínio ainda tem outro arquivo {Destino}; permanece em Output, nova tentativa no próximo ciclo.")]
-    private static partial void LogDestinoOcupado(ILogger logger, string arquivo, string destino);
-
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Falha ao entregar {Arquivo} ({Categoria}); permanece em Output, nova tentativa no próximo ciclo.")]
-    private static partial void LogFalhaEntrega(ILogger logger, string arquivo, CategoriaErro categoria);
+    [LoggerMessage(Message = "Entrega de {Arquivo} à APICondominio: {Situacao} (tentativa {Tentativa}, HTTP {CodigoHttp}, correlação {Correlacao}).")]
+    private static partial void LogTentativa(ILogger logger, LogLevel level, string arquivo, string situacao, int tentativa, string codigoHttp, string correlacao);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Arquivo {Arquivo} (hash {Hash}) em Output não foi gerado pelo serviço; não será entregue (ARQUIVO_OUTPUT_DESCONHECIDO).")]
     private static partial void LogDesconhecido(ILogger logger, string arquivo, string hash);
@@ -332,7 +389,7 @@ internal sealed partial class ServicoReplicacao(
     [LoggerMessage(Level = LogLevel.Warning, Message = "Entrega pendente de {Arquivo} sem origem em Output nem em Processed; ignorada.")]
     private static partial void LogOrigemAusente(ILogger logger, string arquivo);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Arquivo {Arquivo} em Output já foi entregue ao Condomínio como {Destino}; sai da fila sem nova cópia.")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "Arquivo {Arquivo} em Output já foi entregue ao Condomínio como {Destino}; sai da fila sem novo envio.")]
     private static partial void LogJaEntregue(ILogger logger, string arquivo, string? destino);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Arquivo {Arquivo} já entregue foi movido de Output para Processed (histórico da versão anterior).")]

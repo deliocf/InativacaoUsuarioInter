@@ -33,7 +33,8 @@ public interface IPoliticaFluxo
 
 /// <summary>
 /// Instância Inter: raiz <c>FolderPathInter</c>, histórico em <c>Processed</c>, fila de saída em <c>Output</c>
-/// e entrega ao Condomínio (feature 002, FR-006–FR-011).
+/// e entrega ao Condomínio pela APICondominio (feature 003, specs/003-api-condominio/contracts/entrega-inter.md).
+/// O Inter não usa <c>FolderPathCondominio</c> nem grava no servidor do Condomínio.
 /// </summary>
 internal sealed class PoliticaFluxoInter(ConfiguracaoServico configuracao) : IPoliticaFluxo
 {
@@ -60,7 +61,8 @@ internal sealed class PoliticaFluxoCondominio(ConfiguracaoServico configuracao) 
 {
     public Instancia Instancia => Instancia.Condominio;
 
-    public string Raiz { get; } = configuracao.RaizCondominio;
+    public string Raiz { get; } = configuracao.RaizCondominio
+        ?? throw new InvalidOperationException("SharePointFolder:FolderPathCondominio ausente.");
 
     public string NomeConcluidos => NomesPastas.Processed;
 

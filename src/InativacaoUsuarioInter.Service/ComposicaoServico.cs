@@ -37,6 +37,7 @@ public static class ComposicaoServico
         servicos.AddOptions<ConnectionStringOptions>().Bind(configuracao.GetSection(ConnectionStringOptions.Secao)).ValidateOnStart();
         servicos.AddOptions<ProcessamentoOptions>().Bind(configuracao.GetSection(ProcessamentoOptions.Secao)).ValidateOnStart();
         servicos.AddOptions<ResilienciaOptions>().Bind(configuracao.GetSection(ResilienciaOptions.Secao)).ValidateOnStart();
+        servicos.AddOptions<APICondominioOptions>().Bind(configuracao.GetSection(APICondominioOptions.Secao)).ValidateOnStart();
         servicos.AddOptions<TelemetriaOptions>().Bind(configuracao.GetSection(TelemetriaOptions.Secao));
         servicos.TryAddSingleton(configuracao);
         servicos.AddSingleton<IValidateOptions<SettingsOptions>, ValidadorSettings>();
@@ -44,6 +45,7 @@ public static class ComposicaoServico
         servicos.AddSingleton<IValidateOptions<ConnectionStringOptions>, ValidadorConexao>();
         servicos.AddSingleton<IValidateOptions<ProcessamentoOptions>, ValidadorProcessamento>();
         servicos.AddSingleton<IValidateOptions<ResilienciaOptions>, ValidadorResiliencia>();
+        servicos.AddSingleton<IValidateOptions<APICondominioOptions>>(sp => new ValidadorApiCondominio(configuracao, ambiente));
 
         servicos.TryAddSingleton(TimeProvider.System);
         servicos.AddSingleton(sp => ConfiguracaoServico.Criar(
@@ -82,6 +84,16 @@ public static class ComposicaoServico
         servicos.AddSingleton<MigradorLegado>();
         servicos.AddSingleton<ProcessadorArquivo>();
         servicos.AddSingleton<Recuperacao>();
+        // Entrega Inter → APICondominio (feature 003): timeout de conexão no handler, de operação no pipeline Polly.
+        servicos.AddHttpClient(ClienteApiCondominio.NomeCliente, c => c.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(sp => ClienteApiCondominio.CriarHandler(
+                sp.GetRequiredService<ConfiguracaoServico>(), sp.GetRequiredService<IOptions<APICondominioOptions>>().Value, ambiente));
+        servicos.AddSingleton<IClienteApiCondominio>(sp => new ClienteApiCondominio(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<IOptions<APICondominioOptions>>(),
+            ambiente,
+            sp.GetRequiredService<TimeProvider>()));
+        servicos.AddSingleton<AgendaReenvio>();
         servicos.AddSingleton<IServicoReplicacao, ServicoReplicacao>();
         servicos.AddSingleton<IPublicadorSaude, PublicadorSaudeArquivo>();
         servicos.AddSingleton<SondaDependencias>();

@@ -59,8 +59,8 @@ internal sealed class GerenciadorArquivos(
             Dependencias.PastaLocal,
             _ =>
             {
-                // Somente pastas da própria raiz: falha aqui interrompe o ciclo. A pasta de entrega
-                // {FolderPathCondominio}/Input é criada na entrega (FR-002a), nunca aqui.
+                // Somente pastas da própria raiz: falha aqui interrompe o ciclo. O Inter não cria pastas no
+                // Condomínio: a entrega é feita pela APICondominio (feature 003).
                 foreach (var pasta in politica.PastasObrigatorias)
                 {
                     var caminho = Path.Combine(politica.Raiz, pasta);

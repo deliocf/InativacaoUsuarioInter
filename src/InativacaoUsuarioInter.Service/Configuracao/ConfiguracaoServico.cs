@@ -16,7 +16,8 @@ public sealed class ConfiguracaoServico
 
     public string? RaizInter { get; init; }
 
-    public required string RaizCondominio { get; init; }
+    /// <summary><c>FolderPathCondominio</c>: obrigatória só no Condomínio; o Inter entrega pela APICondominio (feature 003).</summary>
+    public string? RaizCondominio { get; init; }
 
     public required string ConexaoWAccess { get; init; }
 
@@ -27,7 +28,7 @@ public sealed class ConfiguracaoServico
     public required ResilienciaOptions Resiliencia { get; init; }
 
     /// <summary>Raiz de pastas da instância corrente.</summary>
-    public string RaizInstancia => Instancia == Instancia.Inter ? RaizInter! : RaizCondominio;
+    public string RaizInstancia => Instancia == Instancia.Inter ? RaizInter! : RaizCondominio!;
 
     public TimeSpan Intervalo => TimeSpan.FromSeconds(IntervaloSegundos);
 
@@ -62,8 +63,7 @@ public sealed class ConfiguracaoServico
             Instancia = instancia,
             IntervaloSegundos = intervalo,
             RaizInter = pastas.Value.FolderPathInter,
-            RaizCondominio = pastas.Value.FolderPathCondominio
-                ?? throw new InvalidOperationException("SharePointFolder:FolderPathCondominio ausente."),
+            RaizCondominio = pastas.Value.FolderPathCondominio,
             ConexaoWAccess = conexao.Value.WAccess
                 ?? throw new InvalidOperationException("ConnectionString:WAccess ausente."),
             DiretorioEstado = diretorioEstado,

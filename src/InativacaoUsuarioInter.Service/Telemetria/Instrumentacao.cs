@@ -84,6 +84,7 @@ internal static class Instrumentacao
         /// <summary>Feature 002: linhas já inativas que só receberam <c>CHDownloadRequired = 1</c>.</summary>
         public const string LinhasMarcadasDownload = "waccess.linhas_marcadas_download";
         public const string Dependencia = "dependencia";
+        public const string StatusHttp = "http.response.status_code";
         public const string StatusDetalhado = "resultado.detalhe";
     }
 }

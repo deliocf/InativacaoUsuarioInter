@@ -5,7 +5,10 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace InativacaoUsuarioInter.Tests.Integration.PontaAPonta;
 
-/// <summary>T082 — ponta a ponta: Inter e Condomínio sobre as mesmas pastas e bancos distintos.</summary>
+/// <summary>
+/// T082 + feature 003 T040 — ponta a ponta: o Inter envia à APICondominio real, cujo <c>InputFolder</c> é
+/// <c>{RaizCondominio}/Input</c>, e o Condomínio processa o arquivo (bancos distintos).
+/// </summary>
 public sealed class InterCondominioTests(SqlServerFixture sql)
 {
     [Fact]
@@ -23,6 +26,8 @@ public sealed class InterCondominioTests(SqlServerFixture sql)
         }
 
         using var ambiente = AmbienteTeste.Criar(bancoInter.StringConexao);
+        await using var api = await ApiCondominioFixture.IniciarAsync(ambiente.PastaCondominio("Input"), cancelamento: ct);
+        ambiente.UsarApi(api);
         ambiente.Depositar("20261111103000.json", """
             [
               { "cpf": "22222222222", "id_responsavel": "1", "nome_responsavel": "Maria Eduarda" },
@@ -80,10 +85,10 @@ public sealed class InterCondominioTests(SqlServerFixture sql)
         // Bug nome-original-sem-trace (constituição v2.0.0, Princípio IV): sem .traceparent no Condomínio, que abre
         // uma raiz de trace própria.
         telemetria.Coletar();
-        var copia = Assert.Single(telemetria.Spans, s => s.DisplayName == "replicacao.copiar");
+        var envio = Assert.Single(telemetria.Spans, s => s.DisplayName == "replicacao.enviar");
         var arquivoCondominio = Assert.Single(
             telemetria.Spans, s => s.DisplayName == "arquivo" && Equals(s.GetTagItem("instancia"), "Condominio"));
-        Assert.NotEqual(copia.TraceId, arquivoCondominio.TraceId);
+        Assert.NotEqual(envio.TraceId, arquivoCondominio.TraceId);
         Assert.Empty(Directory.GetFiles(ambiente.RaizCondominio, "*.traceparent", SearchOption.AllDirectories));
     }
 }

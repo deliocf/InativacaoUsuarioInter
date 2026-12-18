@@ -4,8 +4,9 @@ using InativacaoUsuarioInter.Tests.Comum;
 namespace InativacaoUsuarioInter.Tests.Integration.FluxoInter;
 
 /// <summary>
-/// T033 + feature 002 T021 — fluxo Inter ponta a ponta com SQL Server real e pastas reais: histórico em
-/// <c>Processed</c>, entrega ao Condomínio no mesmo ciclo, fila <c>Output</c> vazia, falhas com o nome do original.
+/// T033 + feature 002 T021 + feature 003 T040 — fluxo Inter ponta a ponta com SQL Server real, pastas reais e a
+/// APICondominio real: histórico em <c>Processed</c>, entrega ao Condomínio pela API no mesmo ciclo, fila <c>Output</c>
+/// vazia, falhas com o nome do original.
 /// </summary>
 public sealed partial class FluxoInterTests(SqlServerFixture sql)
 {
@@ -36,7 +37,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA02_CA03_tres_cpfs_existentes_sao_inativados_auditados_e_arquivo_vai_inteiro_para_Processed_e_Condominio(string nome, string conteudo)
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222", "33333333333", "44444444444");
         cenario.Ambiente.Depositar(nome, conteudo);
 
@@ -55,7 +56,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
         Assert.Empty(cenario.Ambiente.LinhasLog("Fail"));
         Assert.Equal([nome], cenario.Ambiente.Arquivos("Processed"));
         Assert.Equal(conteudo, await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Processed", nome), ct));
-        Assert.Equal(conteudo, await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", nome), ct));
+        Assert.Equal(conteudo, await File.ReadAllTextAsync(Path.Combine(cenario.ApiObrigatoria.InputFolder, nome), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Empty(cenario.Ambiente.Arquivos("Input"));
     }
@@ -64,7 +65,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA04_zeros_a_esquerda_preservados()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "01234567890", "1234567890");
         cenario.Ambiente.Depositar("a.txt", "012.345.678-90,1,Maria\r\n");
 
@@ -79,7 +80,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA05_cpf_ausente_vai_para_Fail_com_o_nome_original_e_sucessos_para_Processed_e_Condominio()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222", "33333333333");
         var outro = await cenario.Banco.InserirUsuarioAsync("55555555555", 0, cancelamento: ct);
         cenario.Ambiente.Depositar("20261111103000.json", Json3);
@@ -102,7 +103,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
         var parteSucesso = Assert.Single(cenario.Ambiente.Arquivos("Processed"));
         Assert.Equal("20261111103000.json", parteSucesso);
         var conteudoSucesso = await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Processed", parteSucesso), ct);
-        Assert.Equal(conteudoSucesso, await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", parteSucesso), ct));
+        Assert.Equal(conteudoSucesso, await File.ReadAllTextAsync(Path.Combine(cenario.ApiObrigatoria.InputFolder, parteSucesso), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Contains("22222222222", conteudoSucesso, StringComparison.Ordinal);
         Assert.Contains("33333333333", conteudoSucesso, StringComparison.Ordinal);
@@ -120,7 +121,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task Usuario_ja_inativo_audita_JA_INATIVO_uma_unica_vez_e_recebe_a_marca_de_download()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 1, cancelamento: ct);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
 
@@ -140,7 +141,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA13_arquivo_malformado_vai_para_Falhas_sem_nenhuma_chamada_SQL(string nome, string conteudo)
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222");
         cenario.Ambiente.Depositar(nome, conteudo);
 
@@ -157,7 +158,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA13_extensoes_nao_suportadas_sao_ignoradas_e_intactas()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         cenario.Ambiente.Depositar("a.csv", "22222222222,1,Maria");
         cenario.Ambiente.Depositar("b.json.tmp", "[");
 
@@ -171,7 +172,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task Mesmo_arquivo_depositado_de_novo_nao_gera_efeito_e_sai_da_entrada()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222");
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
@@ -191,7 +192,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
         // Bug ja-inativo-sem-replicacao (FR-009a): o arquivo é identificado por nome + conteúdo; a cópia com outro
         // nome é processada (JA_INATIVO) e entregue, porque no Condomínio o cadastro pode estar ativo.
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222");
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
@@ -211,7 +212,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task US2_cenario5_tudo_falho_so_gera_o_arquivo_de_Fail()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         cenario.Ambiente.Depositar("b.txt", "77777777777,1,Sem cadastro\r\n88888888888,2,Outro\r\n");
 
         await cenario.CicloAsync(ct);
@@ -220,7 +221,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
         Assert.Equal("77777777777,1,Sem cadastro\r\n88888888888,2,Outro\r\n", await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Fail", "b.txt"), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Processed"));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
-        Assert.Empty(cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
+        Assert.Empty(cenario.ApiObrigatoria.ArquivosEntrada());
         Assert.Empty(cenario.Ambiente.Arquivos("Input"));
     }
 
@@ -229,7 +230,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     {
         // Bug nome-original-sem-trace (FR-010): nunca renomear; os registros novos são acrescentados ao arquivo existente.
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         cenario.Ambiente.Depositar("c.txt", "77777777777,1,Primeiro\r\n");
         await cenario.CicloAsync(ct);
 
@@ -247,7 +248,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task CA15_conteudo_malicioso_eh_dado_invalido_e_nao_afeta_os_demais()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await SemearAsync(cenario, "22222222222");
         cenario.Ambiente.Depositar("a.txt", "1'; DROP TABLE CHMain;--,1,x\r\n22222222222,2,Maria \"aspas\"; DELETE\r\n");
 
@@ -262,7 +263,7 @@ public sealed partial class FluxoInterTests(SqlServerFixture sql)
     public async Task Cpf_com_dois_cadastros_inativa_ambos_com_uma_auditoria_e_aviso_sem_cpf()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, 1, cancelamento: ct);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, 2, cancelamento: ct);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");

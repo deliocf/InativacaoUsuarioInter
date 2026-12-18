@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using InativacaoUsuarioInter.Service.Arquivos;
 using InativacaoUsuarioInter.Service.Ciclo;
 using InativacaoUsuarioInter.Service.Configuracao;
+using InativacaoUsuarioInter.Service.Replicacao;
 using InativacaoUsuarioInter.Service.Resiliencia;
 using InativacaoUsuarioInter.Service.Telemetria;
 using Microsoft.Data.SqlClient;
@@ -11,13 +11,14 @@ namespace InativacaoUsuarioInter.Service.Saude;
 
 /// <summary>
 /// Readiness ativa das dependências a cada ciclo (FR-040, constituição "Health"): sonda o WAccess com
-/// <c>SELECT 1</c> e (Inter) o destino da replicação, pelos mesmos pipelines (timeout, retry, circuito),
+/// <c>SELECT 1</c> e (Inter) a APICondominio com <c>GET …/saude</c>, pelos mesmos pipelines (timeout, retry, circuito),
 /// mesmo quando não há arquivos a processar. Dependências já marcadas indisponíveis no ciclo não são sondadas
 /// de novo. A pasta local já é exercitada a cada ciclo pela garantia da estrutura de diretórios.
 /// </summary>
 internal sealed partial class SondaDependencias(
     ConfiguracaoServico configuracao,
     IPoliticaFluxo politica,
+    IClienteApiCondominio clienteApi,
     ProvedorPipelines pipelines,
     EstadoDependenciasCiclo dependencias,
     TimeProvider relogio,
@@ -39,11 +40,13 @@ internal sealed partial class SondaDependencias(
         {
             await SondarAsync(
                 Dependencias.Replicacao,
-                _ =>
+                async ct =>
                 {
-                    // Só sonda o destino; falha marca a replicação indisponível sem bloquear o ciclo (FR-002a).
-                    Directory.CreateDirectory(Path.Combine(configuracao.RaizCondominio, NomesPastas.Input));
-                    return ValueTask.CompletedTask;
+                    // Só sonda a API (200 = disponível); falha marca a dependência indisponível sem bloquear o ciclo.
+                    if (!await clienteApi.SondarAsync(ct))
+                    {
+                        throw new ApiCondominioTransitoriaException(503);
+                    }
                 },
                 cancelamento);
         }

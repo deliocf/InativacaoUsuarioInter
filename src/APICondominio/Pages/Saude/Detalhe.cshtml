@@ -1,0 +1,15 @@
+@page "/saude/detalhe"
+@model APICondominio.Pages.Saude.DetalheModel
+@{
+    ViewData["Title"] = "Estado do serviço";
+}
+<h1>Estado do serviço</h1>
+<table class="estado">
+    <tbody>
+        <tr><th scope="row">Pasta de destino (InputFolder)</th><td>@Model.Rotulo(Model.Destino)</td></tr>
+        <tr><th scope="row">Base de usuários</th><td>@Model.Rotulo(Model.BaseUsuarios)</td></tr>
+        <tr><th scope="row">Auditoria (log_recebimento.log)</th><td>@Model.Rotulo(Model.Auditoria)</td></tr>
+        <tr><th scope="row">Circuito do destino</th><td>@Model.Circuito</td></tr>
+    </tbody>
+</table>
+<p><a asp-page="/Index">Voltar</a></p>

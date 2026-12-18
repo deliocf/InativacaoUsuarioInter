@@ -1,0 +1,18 @@
+@page
+@model LoginModel
+@{
+    ViewData["Title"] = "Entrar";
+}
+<h1>Entrar</h1>
+@if (Model.Erro is not null)
+{
+    <p class="erro" role="alert">@Model.Erro</p>
+}
+<form method="post" class="formulario">
+    <label for="Usuario">Usuário</label>
+    <input id="Usuario" name="Usuario" type="text" autocomplete="username" required value="@Model.Usuario" />
+    <label for="Senha">Senha</label>
+    <input id="Senha" name="Senha" type="password" autocomplete="current-password" required />
+    <button type="submit">Entrar</button>
+</form>
+<p class="ajuda">Esqueceu a senha? Solicite a redefinição à Rocket-Tec.</p>

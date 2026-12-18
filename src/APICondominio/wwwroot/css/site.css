@@ -1,0 +1,23 @@
+/* APICondominio — layout simples e responsivo (uma coluna abaixo de 600 px), sem JavaScript. */
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Segoe UI", Arial, sans-serif; color: #1f2933; background: #f5f7fa; }
+.topo { display: flex; align-items: center; justify-content: space-between; padding: 0.75rem 1.5rem; background: #243b53; color: #fff; }
+.marca { font-weight: 600; }
+.topo .sair button { background: transparent; color: #fff; border: 1px solid #fff; }
+.conteudo { max-width: 40rem; margin: 2rem auto; padding: 1.5rem; background: #fff; border-radius: 6px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
+h1 { margin-top: 0; font-size: 1.5rem; }
+.formulario { display: grid; grid-template-columns: 10rem 1fr; gap: 0.75rem 1rem; align-items: center; }
+.formulario label { font-weight: 600; }
+.formulario button, .formulario .ajuda { grid-column: 2; }
+input[type="text"], input[type="password"], input[type="file"] { width: 100%; padding: 0.5rem; border: 1px solid #9aa5b1; border-radius: 4px; font: inherit; }
+button { padding: 0.5rem 1rem; border: none; border-radius: 4px; background: #2680c2; color: #fff; font: inherit; cursor: pointer; justify-self: start; }
+.erro { color: #8a1c1c; background: #fdecea; padding: 0.75rem; border-radius: 4px; }
+.aviso { color: #1d5c2e; background: #e6f4ea; padding: 0.75rem; border-radius: 4px; }
+.ajuda { color: #52606d; font-size: 0.9rem; }
+.estado { width: 100%; border-collapse: collapse; }
+.estado th, .estado td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e4e7eb; }
+@media (max-width: 600px) {
+    .conteudo { margin: 0; border-radius: 0; }
+    .formulario { grid-template-columns: 1fr; }
+    .formulario button, .formulario .ajuda { grid-column: 1; }
+}

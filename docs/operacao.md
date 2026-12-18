@@ -13,7 +13,7 @@ A cada ciclo, o serviço:
 5. Grava uma linha por CPF em `Logs/log_inativacao.log` (auditoria) e em `Fail/log_inativacao.log` (falhas).
 6. Guarda o arquivo concluído em `Processed`; os registros com falha definitiva vão para `Fail/<nome do original>`; pendências ficam na entrada.
 
-Na instalação Inter, cada arquivo concluído também entra na fila `<FolderPathInter>/Output` e é entregue em `<FolderPathCondominio>/Input` **no mesmo ciclo**; com a entrega confirmada, ele sai de `Output`. Se o Condomínio estiver indisponível, o arquivo espera em `Output` e a entrega é tentada a cada ciclo, sem bloquear a entrada do Inter.
+Na instalação Inter, cada arquivo concluído também entra na fila `<FolderPathInter>/Output` e é entregue à **APICondominio** **no mesmo ciclo**, por HTTPS (`POST <APICondominio:BaseUrl>/api/arquivos`, com token). A APICondominio, instalada no servidor do Condomínio, grava o arquivo em `<FolderPathCondominio>/Input`. O Inter **não grava mais nada** nessa pasta. Com a entrega confirmada (resposta 201 ou 200), o arquivo sai de `Output`. Se a API estiver indisponível ou recusar o envio, o arquivo espera em `Output` e a entrega é tentada de novo conforme a seção 12, sem bloquear a entrada do Inter. Instalação e operação da API: [docs/apicondominio/](apicondominio/).
 
 O primeiro ciclo roda na partida. Cada ciclo seguinte começa `Settings:IntervalSeconds` segundos (de 10 a 21600) **depois do fim** do anterior.
 
@@ -52,14 +52,18 @@ O ajuste do projeto de setup exige o Visual Studio com a extensão *Microsoft Vi
 
 ## 3. Configuração (`appsettings.json`)
 
-O contrato completo está em [contracts/configuracao.md](../specs/001-inativacao-usuarios-waccess/contracts/configuracao.md).
+O contrato completo está em [contracts/configuracao.md](../specs/001-inativacao-usuarios-waccess/contracts/configuracao.md). As chaves da entrega pela APICondominio estão em [003 contracts/configuracao.md](../specs/003-api-condominio/contracts/configuracao.md), seção 2.
 
 | Chave | Inter | Condomínio |
 | --- | --- | --- |
 | `Settings:Instancia` | `Inter` | `Condominio` |
 | `Settings:IntervalSeconds` | 10–21600 | 10–21600 |
 | `SharePointFolder:FolderPathInter` | obrigatória | — |
-| `SharePointFolder:FolderPathCondominio` | obrigatória (destino da replicação) | obrigatória |
+| `SharePointFolder:FolderPathCondominio` | não usada (se existir, é ignorada) | obrigatória (raiz própria) |
+| `APICondominio:BaseUrl` | obrigatória; URL absoluta `https` da APICondominio | ignorada |
+| `APICondominio:Token` | obrigatória; mesmo valor de `Autenticacao:TokenAcesso` da APICondominio | ignorada |
+| `APICondominio:IntervaloReenvioDefinitivoMinutos` | opcional, padrão `60` (5–1440) | ignorada |
+| `APICondominio:EsperaPadrao429Minutos` | opcional, padrão `15` (1–1440); usada quando o 429 vem sem `Retry-After` | ignorada |
 | `ConnectionString:WAccess` | WAccess do Inter | WAccess do Condomínio |
 | `Processamento:DiretorioEstado` | padrão `%ProgramData%\InativacaoUsuarioInter\Inter` | padrão `%ProgramData%\InativacaoUsuarioInter\Condominio` |
 
@@ -67,6 +71,8 @@ O contrato completo está em [contracts/configuracao.md](../specs/001-inativacao
 - `appsettings.json` **não é versionado** (`.gitignore`). O repositório só contém `appsettings.example.json`, com placeholders.
 - No ambiente local de testes, a senha fica explícita no `appsettings.json` local (documento-base §4.1). **Ela já esteve no histórico do git**, então troque a senha do usuário `waccess` de testes.
 - Para exportar telemetria, defina `Telemetria:OtlpEndpoint` (ex.: `http://coletor:4317`). Sem o endpoint, a instrumentação continua ativa e nada é enviado.
+- O envio à APICondominio reaproveita `Resiliencia:Replicacao:*` (tentativas, intervalos, circuito). `Resiliencia:Replicacao:TimeoutConexaoSegundos` (padrão 15) é o timeout de conexão e `Resiliencia:Replicacao:TimeoutOperacaoSegundos` (padrão 30), o de cada envio.
+- `APICondominio:Token` nunca aparece em logs nem em mensagens de validação. Não use em produção o token do ambiente de desenvolvimento.
 
 ## 4. Contas e permissões (dados pessoais, LGPD — FR-038)
 
@@ -76,9 +82,10 @@ O contrato completo está em [contracts/configuracao.md](../specs/001-inativacao
 | `<raiz>/Processed` (e `<raiz>/Output` no Inter) | leitura e escrita | somente leitura para a operação |
 | `<raiz>/Logs`, `<raiz>/Fail` | leitura e escrita | **somente operação autorizada**: contêm CPF e nome |
 | `Processamento:DiretorioEstado` (disco **local**) | controle total | **nenhum**: `estado.db` guarda linhas com CPF e nome |
-| `<FolderPathCondominio>/Input` (no servidor Inter) | criar a pasta, escrita, renomear, excluir `.tmp` | — |
 
 O diário `estado.db` (SQLite) não pode ficar em compartilhamento de rede.
+
+A conta do serviço do Inter **não precisa mais de acesso** à pasta `<FolderPathCondominio>/Input`. Ela só precisa de saída HTTPS para `APICondominio:BaseUrl`. Depois de confirmar as entregas pela API (seção 12), remova as permissões que o Inter tinha nessa pasta. No servidor do Condomínio, quem grava em `Input` é a identidade do pool da APICondominio ([instalacao.md](apicondominio/instalacao.md), seção 5).
 
 ## 5. Arquivos de entrada
 
@@ -99,8 +106,8 @@ O contrato está em [contracts/arquivos-entrada.md](../specs/001-inativacao-usua
 | Registro inválido | — | Fail `causa=DADO_INVALIDO` | idem |
 | Arquivo inválido ou acima do limite | — | Fail `ARQUIVO_INVALIDO` / `ARQUIVO_EXCEDE_LIMITE` | arquivo inteiro movido para `Fail/` |
 | Banco ou pasta indisponível | — | nenhuma linha (só log técnico) | pendentes ficam em `Input/<base>__pendente-<h8>.<ext>`, ou o arquivo fica intacto se nada foi concluído |
-| Todos com sucesso | — | — | arquivo original movido para `Processed`; no Inter, também entregue ao Condomínio |
-| Sucesso parcial | — | — | `<base>__sucesso-<h8>.<ext>` em `Processed` (no Inter, também entregue ao Condomínio) |
+| Todos com sucesso | — | — | arquivo original movido para `Processed`; no Inter, também entregue ao Condomínio pela APICondominio |
+| Sucesso parcial | — | — | `<base>__sucesso-<h8>.<ext>` em `Processed` (no Inter, também entregue ao Condomínio pela APICondominio) |
 
 Os arquivos de `Fail/` têm o mesmo nome e formato do original e servem para correção e reenvio manual. Se já existir em `Fail/` um arquivo com o mesmo nome e outro conteúdo (o mesmo nome reenviado dias depois), o novo recebe o nome `<base>__<h8>.<ext>`; nada é sobrescrito.
 
@@ -108,7 +115,8 @@ Os arquivos de `Fail/` têm o mesmo nome e formato do original e servem para cor
 
 O arquivo `<DiretorioEstado>/saude.json` é regravado na partida e no início e fim de cada ciclo. O contrato está em [contracts/saude.md](../specs/001-inativacao-usuarios-waccess/contracts/saude.md).
 
-- **Readiness**: a cada ciclo o serviço testa o WAccess (`SELECT 1`) e, no Inter, o destino da replicação, mesmo sem arquivos a processar.
+- **Readiness**: a cada ciclo o serviço testa o WAccess (`SELECT 1`) e, no Inter, a APICondominio (`GET <APICondominio:BaseUrl>/saude`; 200 = disponível), mesmo sem arquivos a processar.
+- **Nome da dependência de entrega**: no `saude.json` a chave continua `dependencias.replicacao` (contrato v1 inalterado; `NaoAplicavel` no Condomínio). No circuit breaker, nas métricas (rótulo `dependencia`) e nos logs, o identificador é `api-condominio` (antes `pasta-replicacao`).
 - **`backlog.arquivoEntradaMaisAntigoDesde`** e a métrica `idade_arquivo_entrada_mais_antigo_s` mostram há quanto tempo o arquivo mais antigo está parado em `Input`, inclusive os travados por outro processo.
 - **Liveness**: considere o serviço parado se `agora > proximoCicloPrevisto + 2 × intervaloSegundos + 300 s`.
 - **`status`**:
@@ -123,7 +131,7 @@ O arquivo `<DiretorioEstado>/saude.json` é regravado na partida e no início e 
 | `PERMISSAO_NEGADA` | Falha de permissão em pasta | Corrigir as ACLs (seção 4) |
 | `CONFIGURACAO_WACCESS` | Login, objeto ou permissão no banco | Verificar `ConnectionString:WAccess` e o usuário do banco |
 | `ARQUIVO_OUTPUT_DESCONHECIDO` | Há na fila `Output` um arquivo que o serviço não gerou | Ele **não será entregue** ao Condomínio; remova-o ou reenvie pela entrada |
-| `ENTREGA_PENDENTE_ACIMA_LIMITE` | Arquivo na fila `Output` do Inter há mais de `AlertaPendenciaHoras` (24 h) sem conseguir ser entregue ao Condomínio | Verificar o acesso a `<FolderPathCondominio>/Input`; o Condomínio ainda não recebeu essas inativações |
+| `ENTREGA_PENDENTE_ACIMA_LIMITE` | Arquivo na fila `Output` do Inter há mais de `AlertaPendenciaHoras` (24 h) sem conseguir ser entregue ao Condomínio | Verificar a APICondominio (endereço, token, certificado) e a auditoria `log_recebimento.log`; ver `entrega.ultima_falha` (seção 12). O Condomínio ainda não recebeu essas inativações |
 | `PERMISSAO_ABERTA_DADOS_PESSOAIS` | `Logs`, `Fail` ou o diretório de estado concede leitura a Everyone, Users ou Authenticated Users (Unix: "outros") | Restringir as ACLs (seção 4). Atenção: `%ProgramData%` concede leitura a Users por padrão |
 
 ## 8. Pontos de atenção conhecidos
@@ -172,3 +180,50 @@ A especificação está em [specs/002-ajustes-pastas-fluxo](../specs/002-ajustes
 - No Inter, os arquivos que a versão antiga deixou em `Output` e que já foram entregues vão para `Processed` sem nova entrega; os ainda não entregues são entregues e depois vão para `Processed`.
 - Nenhuma chave de configuração muda. O diário `estado.db` é atualizado sozinho na partida.
 - Cadastros inativados pela versão antiga não recebem `CHDownloadRequired = 1` retroativamente; reenviar o CPF num arquivo grava a marca (status `JA_INATIVO`).
+
+## 12. Entrega pela APICondominio (feature 003)
+
+A especificação está em [specs/003-api-condominio](../specs/003-api-condominio/) e a decisão em [ADR 0002](adr/0002-apicondominio-processo-separado.md). Documentação da API:
+
+- [docs/apicondominio/instalacao.md](apicondominio/instalacao.md): instalação no IIS, configuração, permissões e verificação;
+- [docs/apicondominio/recuperacao.md](apicondominio/recuperacao.md): recuperação de acesso à interface web.
+
+### Ordem de implantação
+
+- **Ordem obrigatória: APICondominio primeiro, Inter depois** (research R-17).
+  1. Instalar e configurar a APICondominio no servidor do Condomínio, com `InputFolder:Path` = `<FolderPathCondominio>/Input`.
+  2. Validar com `GET /saude`, um envio por `curl` e o primeiro login ([instalacao.md](apicondominio/instalacao.md), seção 7).
+  3. Atualizar o Inter, preencher `APICondominio:BaseUrl` e `APICondominio:Token` (seção 3) e reiniciar o serviço. Conferir no `saude.json` do Inter `dependencias.replicacao.status = Disponivel`.
+- O serviço do Condomínio não muda.
+- Se o Inter for atualizado antes de a API estar no ar, as entregas esperam em `Output` como falha transitória, sem perda. Depois de 24 h, aparece o alerta `ENTREGA_PENDENTE_ACIMA_LIMITE`.
+- Os arquivos que já estavam em `Output` e ainda não tinham sido entregues seguem pela API.
+
+### Como o Inter trata as respostas da API
+
+| Resposta | O que o Inter faz | `entrega.ultima_falha` |
+| --- | --- | --- |
+| 201 ou 200 | Entrega confirmada; o arquivo sai de `Output` | — |
+| 409 (já existe no Condomínio um arquivo de mesmo nome com outro conteúdo, ainda não consumido) | Tenta de novo no próximo ciclo (no máximo 1 vez por ciclo) | `DestinoOcupado` |
+| 429 | Espera o tempo do `Retry-After`; sem o cabeçalho, `APICondominio:EsperaPadrao429Minutos` (15 min) | `Adiada429` |
+| 400 ou 413 | Esse arquivo só é tentado de novo depois de `APICondominio:IntervaloReenvioDefinitivoMinutos` (60 min); os demais seguem | `Recusada400` / `Recusada413` |
+| Conteúdo do arquivo não é UTF-8 válido (detectado no Inter, sem envio) | Mesmo intervalo de 60 min para esse arquivo | `ConteudoInvalido` |
+| 401 | Suspende a fila **inteira** por `IntervaloReenvioDefinitivoMinutos`; depois tenta 1 entrega como sonda; se ela for aceita, as demais seguem no mesmo ciclo | `Recusada401` |
+| 5xx (inclusive 503), timeout, conexão recusada ou cortada, erro de certificado | Falha transitória: novas tentativas com jitter no ciclo (pipeline `api-condominio`, `Resiliencia:Replicacao`); o circuit breaker pode abrir; nova tentativa no próximo ciclo | `Http<código>` (ex.: `Http503`), `Timeout`, `Conexao` |
+
+- Reiniciar o serviço do Inter zera essa agenda: toda pendência é tentada no primeiro ciclo. Use isso depois de corrigir o token, por exemplo.
+- Nenhuma resposta tira o arquivo de `Output` sem entrega confirmada, e nenhuma refaz a inativação ou a auditoria.
+- `ultima_falha` fica no diário (`estado.db`, tabela `entrega`), junto com o número de tentativas. O log técnico de cada tentativa traz o nome do arquivo, a situação, a tentativa, o código HTTP e a `correlacao` devolvida pela API, nunca o token ou o conteúdo.
+
+### Diagnóstico por `ultima_falha`
+
+| Valor | Onde olhar |
+| --- | --- |
+| `Recusada401` | `APICondominio:Token` (Inter) diferente de `Autenticacao:TokenAcesso` (API). Corrija e reinicie o serviço do Inter |
+| `Adiada429` | A origem do Inter foi bloqueada na API por tokens errados (5 em 15 min). Confira o token e, se houver proxy à frente do IIS, `Rede:ProxiesConfiaveis` da API |
+| `Recusada400` / `Recusada413` | A API recusou o nome ou o tamanho. Procure o arquivo em `log_recebimento.log` (`resultado=INVALIDO` ou `GRANDE_DEMAIS`) |
+| `ConteudoInvalido` | O arquivo em `Output` não está em UTF-8 válido. É raro, porque a entrada do Inter já exige UTF-8: confira se o arquivo foi alterado em `Output` |
+| `DestinoOcupado` | O Condomínio ainda não consumiu o arquivo anterior de mesmo nome. Confira se o serviço do Condomínio está rodando |
+| `Http503` | A API não consegue gravar em `InputFolder:Path` ou está sobrecarregada. Veja **Estado do serviço** (`/saude/detalhe`) na interface web |
+| `Timeout` / `Conexao` | Rede, DNS, firewall de saída do Inter ou certificado do site (nome, validade, cadeia) |
+
+A auditoria da API fica em `<Armazenamento:DiretorioDados>\Logs\log_recebimento.log` no servidor do Condomínio (padrão `%ProgramData%\APICondominio\Logs\log_recebimento.log`): uma linha por tentativa, com data, canal, origem, arquivo, SHA-256 e resultado.

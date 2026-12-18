@@ -1,114 +1,106 @@
-using System.Text.RegularExpressions;
+using InativacaoUsuarioInter.Service.Estado;
 using InativacaoUsuarioInter.Tests.Comum;
 
 namespace InativacaoUsuarioInter.Tests.Contract.Replicacao;
 
 /// <summary>
-/// T073 + feature 002 T020 — protocolo de entrega Inter → Condomínio v2
-/// (specs/002-ajustes-pastas-fluxo/contracts/replicacao.md): fila Output, destino Condominio/Input, limpeza após Entregue.
+/// T073 + feature 002 T020 + feature 003 T037 — regras da fila de entrega que continuam valendo na v3
+/// (specs/003-api-condominio/contracts/entrega-inter.md): fila <c>Output</c>, reconciliação, limpeza só depois de
+/// <c>Entregue</c> e arquivos desconhecidos. O destino agora é a APICondominio; a escrita atômica é dela.
 /// </summary>
-public sealed partial class ReplicacaoContratoTests(SqlServerFixture sql)
+public sealed class ReplicacaoContratoTests(SqlServerFixture sql)
 {
+    private const string Nome = "20261111103000.txt";
     private const string Conteudo = "22222222222,1,Maria\r\n";
-
-    [GeneratedRegex("^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")]
-    private static partial Regex Traceparent();
 
     private async Task<Cenario> CriarComArquivoAsync(CancellationToken ct)
     {
-        var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, cancelamento: ct);
-        cenario.Ambiente.Depositar("20261111103000.txt", Conteudo);
+        cenario.Ambiente.Depositar(Nome, Conteudo);
         return cenario;
     }
 
     [Fact]
-    public async Task Copia_byte_a_byte_sem_sidecar_traceparent_e_sem_temporario_visivel()
+    public async Task Entregue_sai_de_Output_e_nada_eh_gravado_no_servidor_do_Condominio()
     {
-        // Bug nome-original-sem-trace: nenhum arquivo de trace no Condomínio; o traceparent fica só no diário do Inter.
         var ct = TestContext.Current.CancellationToken;
-        using var telemetria = new ColetorTelemetria();
         await using var cenario = await CriarComArquivoAsync(ct);
 
         await cenario.CicloAsync(ct);
 
-        var destino = cenario.Ambiente.PastaCondominio("Input");
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
+        Assert.Equal([Nome], cenario.ApiObrigatoria.ArquivosEntrada());
         Assert.Equal(
-            await File.ReadAllBytesAsync(cenario.Ambiente.Pasta("Processed", "20261111103000.txt"), ct),
-            await File.ReadAllBytesAsync(Path.Combine(destino, "20261111103000.txt"), ct));
+            await File.ReadAllBytesAsync(cenario.Ambiente.Pasta("Processed", Nome), ct),
+            await File.ReadAllBytesAsync(Path.Combine(cenario.ApiObrigatoria.InputFolder, Nome), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
-        Assert.Contains(telemetria.Spans, s => s.DisplayName == "replicacao.copiar");
-        Assert.Empty(Directory.GetFiles(destino, "*.tmp"));
-        Assert.Empty(Directory.GetFiles(destino, "*.traceparent"));
+        Assert.False(Directory.Exists(cenario.Ambiente.PastaCondominio("Input")));
+        Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
     }
 
     [Fact]
-    public async Task Colisao_com_mesmo_conteudo_eh_noop()
+    public async Task API_ja_com_o_mesmo_conteudo_responde_200_e_a_entrega_eh_concluida()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarComArquivoAsync(ct);
-        var destino = cenario.Ambiente.PastaCondominio("Input");
-        Directory.CreateDirectory(destino);
-        await File.WriteAllTextAsync(Path.Combine(destino, "20261111103000.txt"), Conteudo, ct);
+        Directory.CreateDirectory(cenario.ApiObrigatoria.InputFolder);
+        await File.WriteAllTextAsync(Path.Combine(cenario.ApiObrigatoria.InputFolder, Nome), Conteudo, ct);
 
         await cenario.CicloAsync(ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
+        Assert.Equal([Nome], cenario.ApiObrigatoria.ArquivosEntrada());
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
+        Assert.EndsWith("resultado=IDENTICO", Assert.Single(cenario.ApiObrigatoria.LerAuditoria()), StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task Colisao_com_conteudo_diferente_aguarda_e_entrega_com_nome_original_depois_de_consumido()
+    public async Task Conteudo_diferente_na_API_aguarda_na_fila_e_entrega_com_nome_original_depois_de_consumido()
     {
-        // Bug nome-original-sem-trace: nunca renomear nem sobrescrever no Condomínio; a entrega espera na fila Output.
+        // Nunca renomear nem sobrescrever no Condomínio: 409 → a entrega espera na fila Output.
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarComArquivoAsync(ct);
-        var destino = cenario.Ambiente.PastaCondominio("Input");
+        var destino = cenario.ApiObrigatoria.InputFolder;
         Directory.CreateDirectory(destino);
-        await File.WriteAllTextAsync(Path.Combine(destino, "20261111103000.txt"), "outro conteudo", ct);
+        await File.WriteAllTextAsync(Path.Combine(destino, Nome), "outro conteudo", ct);
 
         await cenario.CicloAsync(ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
-        Assert.Equal("outro conteudo", await File.ReadAllTextAsync(Path.Combine(destino, "20261111103000.txt"), ct));
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Output"));
-        Assert.Equal(1, await cenario.Obter<Service.Estado.IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
+        Assert.Equal("outro conteudo", await File.ReadAllTextAsync(Path.Combine(destino, Nome), ct));
+        Assert.Equal([Nome], cenario.Ambiente.Arquivos("Output"));
+        Assert.Equal(1, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
 
         // O Condomínio consumiu o arquivo anterior: a entrega sai com o nome original.
-        File.Delete(Path.Combine(destino, "20261111103000.txt"));
+        File.Delete(Path.Combine(destino, Nome));
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
-        Assert.Equal(Conteudo, await File.ReadAllTextAsync(Path.Combine(destino, "20261111103000.txt"), ct));
+        Assert.Equal(Conteudo, await File.ReadAllTextAsync(Path.Combine(destino, Nome), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
-        Assert.Equal(0, await cenario.Obter<Service.Estado.IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
+        Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
     }
 
     [Fact]
-    public async Task Destino_inacessivel_mantem_na_fila_sem_bloquear_a_entrada_e_entrega_depois()
+    public async Task API_fora_do_ar_mantem_na_fila_sem_bloquear_a_entrada_e_entrega_depois()
     {
-        // FR-002a: a raiz do Condomínio é um arquivo (impossível criar Condominio/Input) → falha só da entrega.
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarComArquivoAsync(ct);
-        await File.WriteAllTextAsync(cenario.Ambiente.RaizCondominio, "não é pasta", ct);
+        await cenario.ApiObrigatoria.PararAsync();
 
         var resumo = await cenario.CicloAsync(ct);
 
         Assert.Equal(0, resumo.ArquivosComErro);
         Assert.Empty(cenario.Ambiente.Arquivos("Input"));
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Processed"));
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Output"));
+        Assert.Equal([Nome], cenario.Ambiente.Arquivos("Processed"));
+        Assert.Equal([Nome], cenario.Ambiente.Arquivos("Output"));
 
-        File.Delete(cenario.Ambiente.RaizCondominio);
+        await cenario.ApiObrigatoria.IniciarAsync(ct);
 
-        // As falhas abriram o circuito de replicação (pausa de 5 s no ambiente de teste): entrega após a pausa.
+        // As falhas podem ter aberto o circuito api-condominio (pausa de 5 s no ambiente de teste).
         await Task.Delay(TimeSpan.FromSeconds(5.5), ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Contains("20261111103000.txt", cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
+        Assert.Equal([Nome], cenario.ApiObrigatoria.ArquivosEntrada());
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
     }
 
@@ -123,9 +115,7 @@ public sealed partial class ReplicacaoContratoTests(SqlServerFixture sql)
 
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(
-            ["20261111103000.txt"],
-            cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio).Where(a => a.EndsWith(".txt", StringComparison.Ordinal)));
+        Assert.Equal([Nome], cenario.ApiObrigatoria.ArquivosEntrada());
         Assert.Equal(["manual.txt"], cenario.Ambiente.Arquivos("Output"));
         Assert.Contains("falho.txt", cenario.Ambiente.Arquivos("Fail"));
     }

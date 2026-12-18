@@ -13,7 +13,8 @@ internal static class Dependencias
 {
     public const string WAccess = "waccess";
     public const string PastaLocal = "pasta-local";
-    public const string Replicacao = "pasta-replicacao";
+    /// <summary>Entrega Inter → APICondominio (feature 003); lê <c>Resiliencia:Replicacao</c>.</summary>
+    public const string Replicacao = "api-condominio";
 
     public static readonly IReadOnlyList<string> Todas = [WAccess, PastaLocal, Replicacao];
 }

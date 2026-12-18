@@ -10,17 +10,20 @@ using Microsoft.Extensions.DependencyInjection;
 namespace InativacaoUsuarioInter.Tests.Integration.Replicacao;
 
 /// <summary>
-/// T074 + feature 002 T022 — entrega Inter → Condomínio com fila Output (FR-002a, FR-004a, FR-006–FR-011, SC-004,
-/// contracts/replicacao.md v2, análise N2).
+/// T074 + feature 002 T022 + feature 003 T039 — entrega Inter → Condomínio pela APICondominio real, com fila Output
+/// (FR-004a, FR-006–FR-011, SC-004, specs/003-api-condominio/contracts/entrega-inter.md, análise N2). O Inter não grava
+/// nada em <c>{FolderPathCondominio}/Input</c>; "entregue" = presente no <c>InputFolder</c> da API.
 /// </summary>
 public sealed class ReplicacaoTests(SqlServerFixture sql)
 {
-    private static string[] Entregues(AmbienteTeste ambiente) =>
-        ambiente.Arquivos("Input", ambiente.RaizCondominio).Where(a => !a.EndsWith(".traceparent", StringComparison.Ordinal)).ToArray();
+    private static string[] Entregues(Cenario cenario) => cenario.ApiObrigatoria.ArquivosEntrada();
+
+    private static string NaApi(Cenario cenario, string nome) => Path.Combine(cenario.ApiObrigatoria.InputFolder, nome);
 
     private static async Task<Cenario> CriarAsync(SqlServerFixture sql, Action<IServiceCollection>? servicos = null, Func<BancoTeste, string>? conexao = null)
     {
-        var cenario = await Cenario.CriarAsync(sql, ajustarServicos: servicos, conexao: conexao, cancelamento: TestContext.Current.CancellationToken);
+        var cenario = await Cenario.CriarAsync(
+            sql, ajustarServicos: servicos, conexao: conexao, cancelamento: TestContext.Current.CancellationToken, comApi: true);
         foreach (var cpf in new[] { "22222222222", "33333333333" })
         {
             await cenario.Banco.InserirUsuarioAsync(cpf, 0, cancelamento: TestContext.Current.CancellationToken);
@@ -46,17 +49,54 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         Assert.Contains("__pendente-", pendente, StringComparison.Ordinal);
         var sucesso = Assert.Single(cenario.Ambiente.Arquivos("Processed"));
         Assert.Equal("20261111103000.txt", sucesso);
-        Assert.Equal([sucesso], Entregues(cenario.Ambiente));
+        Assert.Equal([sucesso], Entregues(cenario));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
-        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", sucesso), ct));
+        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(NaApi(cenario, sucesso), ct));
     }
 
     [Fact]
-    public async Task CA10_destino_sem_permissao_preserva_origem_alerta_e_entrega_depois()
+    public async Task Arquivo_integro_eh_entregue_no_mesmo_ciclo_sem_pasta_no_Condominio()
+    {
+        // CA-16, CA-17, SC-001: entregue pela API no mesmo ciclo; cópia em Processed; Output vazio.
+        var ct = TestContext.Current.CancellationToken;
+        await using var cenario = await CriarAsync(sql);
+        cenario.Ambiente.Depositar("20261218090000.txt", "22222222222,1,Maria\r\n");
+
+        await cenario.CicloAsync(ct);
+
+        Assert.Equal(["20261218090000.txt"], Entregues(cenario));
+        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(NaApi(cenario, "20261218090000.txt"), ct));
+        Assert.Equal(["20261218090000.txt"], cenario.Ambiente.Arquivos("Processed"));
+        Assert.Empty(cenario.Ambiente.Arquivos("Output"));
+        Assert.False(Directory.Exists(cenario.Ambiente.PastaCondominio("Input")));
+        Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
+    }
+
+    [Fact]
+    public async Task Resposta_200_arquivo_ja_presente_na_API_eh_Entregue()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarAsync(sql);
-        var destino = cenario.Ambiente.PastaCondominio("Input");
+        Directory.CreateDirectory(cenario.ApiObrigatoria.InputFolder);
+        await File.WriteAllTextAsync(NaApi(cenario, "a.txt"), "22222222222,1,Maria\r\n", ct);
+        var antes = File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt"));
+        cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
+
+        await cenario.CicloAsync(ct);
+
+        Assert.Empty(cenario.Ambiente.Arquivos("Output"));
+        Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
+        Assert.Equal(antes, File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt")));
+        Assert.EndsWith("resultado=IDENTICO", Assert.Single(cenario.ApiObrigatoria.LerAuditoria()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CA10_destino_da_API_sem_permissao_preserva_origem_e_entrega_depois()
+    {
+        // A API responde 503 DESTINO_INDISPONIVEL: falha transitória do Inter; o arquivo fica em Output.
+        var ct = TestContext.Current.CancellationToken;
+        await using var cenario = await CriarAsync(sql);
+        var destino = cenario.ApiObrigatoria.InputFolder;
         Directory.CreateDirectory(destino);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
 
@@ -68,24 +108,21 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
             Assert.Empty(cenario.Ambiente.Arquivos("Input"));
             Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
             Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Output"));
-            Assert.Empty(Entregues(cenario.Ambiente));
+            Assert.Empty(Entregues(cenario));
             Assert.Equal(1, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
             using var saude = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(cenario.Ambiente.DiretorioEstado, "saude.json"), ct));
             Assert.Equal("Indisponivel", saude.RootElement.GetProperty("dependencias").GetProperty("replicacao").GetProperty("status").GetString());
-            Assert.Contains(
-                saude.RootElement.GetProperty("alertas").EnumerateArray(),
-                a => a.GetProperty("codigo").GetString() == "PERMISSAO_NEGADA");
         }
         finally
         {
             restaurar();
         }
 
-        // As falhas abriram o circuito de replicação: a entrega ocorre após a pausa (SC-004).
+        // As falhas abriram o circuito api-condominio: a entrega ocorre após a pausa (SC-004).
         await Task.Delay(TimeSpan.FromSeconds(5.5), ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
+        Assert.Equal(["a.txt"], Entregues(cenario));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
         Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
@@ -98,7 +135,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         await using var cenario = await CriarAsync(sql);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
-        var copiado = File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt"));
+        var copiado = File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt"));
 
         for (var i = 0; i < 100; i++)
         {
@@ -108,8 +145,8 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         await cenario.ReiniciarAsync();
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
-        Assert.Equal(copiado, File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt")));
+        Assert.Equal(["a.txt"], Entregues(cenario));
+        Assert.Equal(copiado, File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt")));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
     }
@@ -124,7 +161,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
 
         await cenario.CicloAsync(ct);
 
-        var entregue = Assert.Single(Entregues(cenario.Ambiente));
+        var entregue = Assert.Single(Entregues(cenario));
         Assert.Equal("misto.txt", entregue);
         Assert.Contains("invalido.json", cenario.Ambiente.Arquivos("Fail"));
     }
@@ -139,23 +176,23 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         await using var cenario = await CriarAsync(sql);
         cenario.Ambiente.Depositar("20261112111122.txt", "22222222222,3,Delio\r\n33333333333,3,Delio\r\n44444444444,3,Delio\r\n");
         await cenario.CicloAsync(ct);
-        var primeira = Assert.Single(Entregues(cenario.Ambiente));
+        var primeira = Assert.Single(Entregues(cenario));
         Assert.Equal("20261112111122.txt", primeira);
 
         // O Condomínio consumiu a primeira entrega.
-        File.Delete(cenario.Ambiente.PastaCondominio("Input", primeira));
+        File.Delete(NaApi(cenario, primeira));
         cenario.Ambiente.Depositar("20261112111333.txt", "22222222222,3,Delio\r\n33333333333,3,Delio\r\n55555555555,3,Delio\r\n");
         await cenario.CicloAsync(ct);
         await cenario.CicloAsync(ct);
 
-        var segunda = Assert.Single(Entregues(cenario.Ambiente));
+        var segunda = Assert.Single(Entregues(cenario));
         Assert.Equal("20261112111333.txt", segunda);
         Assert.Equal(
             "22222222222,3,Delio\r\n33333333333,3,Delio\r\n",
-            await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", segunda), ct));
+            await File.ReadAllTextAsync(NaApi(cenario, segunda), ct));
         Assert.Equal(
             await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Processed", primeira), ct),
-            await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", segunda), ct));
+            await File.ReadAllTextAsync(NaApi(cenario, segunda), ct));
         Assert.Equal(2, cenario.Ambiente.LinhasLog("Logs").Count(l => l.Contains("arquivo=20261112111333.txt", StringComparison.Ordinal) && l.EndsWith("status=JA_INATIVO", StringComparison.Ordinal)));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(0, await cenario.Obter<IArmazenamentoEstado>().ContarEntregasPendentesAsync(ct));
@@ -172,7 +209,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         cenario.Ambiente.Depositar("b.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["a.txt", "b.txt"], Entregues(cenario.Ambiente).Order(StringComparer.Ordinal));
+        Assert.Equal(["a.txt", "b.txt"], Entregues(cenario).Order(StringComparer.Ordinal));
         Assert.Equal(["a.txt", "b.txt"], cenario.Ambiente.Arquivos("Processed").Where(a => !a.EndsWith(".traceparent", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
         Assert.EndsWith("arquivo=b.txt | cpf=22222222222 | id_responsavel=1 | nome_responsavel=Maria | status=JA_INATIVO", cenario.Ambiente.LinhasLog("Logs")[^1], StringComparison.Ordinal);
 
@@ -180,7 +217,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         cenario.Ambiente.Depositar("b.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
         Assert.Equal(2, cenario.Ambiente.LinhasLog("Logs").Length);
-        Assert.Equal(["a.txt", "b.txt"], Entregues(cenario.Ambiente).Order(StringComparer.Ordinal));
+        Assert.Equal(["a.txt", "b.txt"], Entregues(cenario).Order(StringComparer.Ordinal));
         Assert.Empty(cenario.Ambiente.Arquivos("Input"));
     }
 
@@ -197,8 +234,8 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
             b => b.StringConexaoVia(proxy.Porta));
         cenario.Ambiente.Depositar("20261111103000.txt", "22222222222,1,Maria\r\n33333333333,2,Carlos\r\n");
         await cenario.CicloAsync(ct);
-        Assert.Equal(["20261111103000.txt"], Entregues(cenario.Ambiente));
-        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", "20261111103000.txt"), ct));
+        Assert.Equal(["20261111103000.txt"], Entregues(cenario));
+        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(NaApi(cenario, "20261111103000.txt"), ct));
 
         proxy.Restaurar();
         await Task.Delay(TimeSpan.FromSeconds(5.5), ct);
@@ -209,14 +246,14 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
             "22222222222,1,Maria\r\n33333333333,2,Carlos\r\n",
             await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Processed", "20261111103000.txt"), ct));
         Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Output"));
-        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", "20261111103000.txt"), ct));
+        Assert.Equal("22222222222,1,Maria\r\n", await File.ReadAllTextAsync(NaApi(cenario, "20261111103000.txt"), ct));
 
         // O Condomínio consumiu a 1ª parte.
-        File.Delete(cenario.Ambiente.PastaCondominio("Input", "20261111103000.txt"));
+        File.Delete(NaApi(cenario, "20261111103000.txt"));
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Input", cenario.Ambiente.RaizCondominio));
-        Assert.Equal("33333333333,2,Carlos\r\n", await File.ReadAllTextAsync(cenario.Ambiente.PastaCondominio("Input", "20261111103000.txt"), ct));
+        Assert.Equal(["20261111103000.txt"], Entregues(cenario));
+        Assert.Equal("33333333333,2,Carlos\r\n", await File.ReadAllTextAsync(NaApi(cenario, "20261111103000.txt"), ct));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["20261111103000.txt"], cenario.Ambiente.Arquivos("Processed"));
         Assert.Empty(cenario.Ambiente.Arquivos("Input"));
@@ -238,7 +275,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         Assert.Equal(["log_inativacao.log", "r.json", "x.txt"], cenario.Ambiente.Arquivos("Fail").Order(StringComparer.Ordinal));
         Assert.Equal("44444444444,1,Inexistente\r\n55555555555,2,Outro\r\n", await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Fail", "x.txt"), ct));
         Assert.Equal("[ {\r\n{ x", await File.ReadAllTextAsync(cenario.Ambiente.Pasta("Fail", "r.json"), ct));
-        Assert.Empty(Entregues(cenario.Ambiente));
+        Assert.Empty(Entregues(cenario));
     }
 
     [Fact]
@@ -250,19 +287,19 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
 
         await cenario.CicloAsync(ct);
 
-        Assert.Empty(Entregues(cenario.Ambiente));
+        Assert.Empty(Entregues(cenario));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["inexistente.txt"], cenario.Ambiente.Arquivos("Fail").Where(a => a.EndsWith(".txt", StringComparison.Ordinal)));
     }
 
     [Fact]
-    public async Task FR004a_Output_herdado_ja_entregue_vai_para_Processed_sem_nova_copia()
+    public async Task FR004a_Output_herdado_ja_entregue_vai_para_Processed_sem_novo_envio()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarAsync(sql);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
-        var copiado = File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt"));
+        var copiado = File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt"));
 
         // Versão anterior: o histórico vivia em Output (entrega já registrada) e não havia Processed.
         File.Move(cenario.Ambiente.Pasta("Processed", "a.txt"), cenario.Ambiente.Pasta("Output", "a.txt"));
@@ -270,8 +307,8 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
 
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
-        Assert.Equal(copiado, File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt")));
+        Assert.Equal(["a.txt"], Entregues(cenario));
+        Assert.Equal(copiado, File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt")));
     }
 
     [Fact]
@@ -281,7 +318,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         await using var cenario = await CriarAsync(sql);
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
-        var copiado = File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt"));
+        var copiado = File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt"));
 
         // Reinício entre "Entregue" e a remoção: a cópia continua na fila e Processed tem o histórico.
         File.Copy(cenario.Ambiente.Pasta("Processed", "a.txt"), cenario.Ambiente.Pasta("Output", "a.txt"));
@@ -290,7 +327,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
 
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
-        Assert.Equal(copiado, File.GetLastWriteTimeUtc(cenario.Ambiente.PastaCondominio("Input", "a.txt")));
+        Assert.Equal(copiado, File.GetLastWriteTimeUtc(NaApi(cenario, "a.txt")));
     }
 
     [Fact]
@@ -298,18 +335,18 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarAsync(sql);
-        await File.WriteAllTextAsync(cenario.Ambiente.RaizCondominio, "destino indisponível", ct);
+        await cenario.ApiObrigatoria.PararAsync();
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Output"));
 
         // Como na versão anterior: só a cópia em Output, sem histórico em Processed.
         File.Delete(cenario.Ambiente.Pasta("Processed", "a.txt"));
-        File.Delete(cenario.Ambiente.RaizCondominio);
+        await cenario.ApiObrigatoria.IniciarAsync(ct);
         await Task.Delay(TimeSpan.FromSeconds(5.5), ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
+        Assert.Equal(["a.txt"], Entregues(cenario));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
         Assert.Equal(1, await cenario.Banco.ContarHistoricoAsync(ct));
@@ -320,16 +357,16 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var cenario = await CriarAsync(sql);
-        await File.WriteAllTextAsync(cenario.Ambiente.RaizCondominio, "destino indisponível", ct);
+        await cenario.ApiObrigatoria.PararAsync();
         cenario.Ambiente.Depositar("a.txt", "22222222222,1,Maria\r\n");
         await cenario.CicloAsync(ct);
 
         File.Delete(cenario.Ambiente.Pasta("Output", "a.txt"));
-        File.Delete(cenario.Ambiente.RaizCondominio);
+        await cenario.ApiObrigatoria.IniciarAsync(ct);
         await Task.Delay(TimeSpan.FromSeconds(5.5), ct);
         await cenario.CicloAsync(ct);
 
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
+        Assert.Equal(["a.txt"], Entregues(cenario));
         Assert.Empty(cenario.Ambiente.Arquivos("Output"));
         Assert.Equal(["a.txt"], cenario.Ambiente.Arquivos("Processed"));
     }
@@ -344,7 +381,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
 
         await cenario.CicloAsync(ct);
 
-        Assert.Empty(Entregues(cenario.Ambiente));
+        Assert.Empty(Entregues(cenario));
         Assert.Equal(["manual.txt"], cenario.Ambiente.Arquivos("Output"));
         using var saude = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(cenario.Ambiente.DiretorioEstado, "saude.json"), ct));
         var alerta = Assert.Single(saude.RootElement.GetProperty("alertas").EnumerateArray());
@@ -374,7 +411,7 @@ public sealed class ReplicacaoTests(SqlServerFixture sql)
         await cenario.CicloAsync(ct);
         Assert.Equal(0, replicacao.HashesCalculadosNoUltimoCiclo);
 
-        Assert.Equal(["a.txt"], Entregues(cenario.Ambiente));
+        Assert.Equal(["a.txt"], Entregues(cenario));
     }
 
     private static Action NegarEscrita(string pasta) =>

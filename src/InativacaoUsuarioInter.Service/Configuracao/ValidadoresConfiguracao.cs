@@ -1,4 +1,5 @@
 using InativacaoUsuarioInter.Service.Entrada.Modelos;
+using InativacaoUsuarioInter.Service.Replicacao;
 using Microsoft.Extensions.Options;
 
 namespace InativacaoUsuarioInter.Service.Configuracao;
@@ -29,7 +30,10 @@ internal sealed class ValidadorSettings : IValidateOptions<SettingsOptions>
     }
 }
 
-/// <summary>Pastas obrigatórias por instância: Inter exige as duas; Condomínio exige a sua. Sempre absolutas.</summary>
+/// <summary>
+/// Pastas obrigatórias por instância, sempre absolutas: o Inter exige <c>FolderPathInter</c> e o Condomínio exige
+/// <c>FolderPathCondominio</c>. Desde a feature 003 o Inter entrega pela APICondominio e ignora <c>FolderPathCondominio</c>.
+/// </summary>
 internal sealed class ValidadorPastas(IConfiguration configuracao) : IValidateOptions<SharePointFolderOptions>
 {
     public ValidateOptionsResult Validate(string? name, SharePointFolderOptions options)
@@ -42,9 +46,9 @@ internal sealed class ValidadorPastas(IConfiguration configuracao) : IValidateOp
             ExigirAbsoluto(options.FolderPathInter, "SharePointFolder:FolderPathInter", "Inter", falhas);
         }
 
-        if (instancia is not null)
+        if (instancia == Instancia.Condominio)
         {
-            ExigirAbsoluto(options.FolderPathCondominio, "SharePointFolder:FolderPathCondominio", instancia.Value.ToString(), falhas);
+            ExigirAbsoluto(options.FolderPathCondominio, "SharePointFolder:FolderPathCondominio", "Condominio", falhas);
         }
 
         return falhas.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(falhas);
@@ -94,6 +98,37 @@ internal static class DetectorChaveLegada
     {
         ArgumentNullException.ThrowIfNull(configuracao);
         return configuracao.GetSection(ChaveLegada).Exists();
+    }
+}
+
+/// <summary>
+/// Seção <c>APICondominio</c>, só para a instância Inter (feature 003, contracts/configuracao.md §2). As mensagens citam a
+/// chave e a regra e nunca contêm o token nem a URL informada.
+/// </summary>
+internal sealed class ValidadorApiCondominio(IConfiguration configuracao, string ambiente) : IValidateOptions<APICondominioOptions>
+{
+    public ValidateOptionsResult Validate(string? name, APICondominioOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (ConfiguracaoServico.InterpretarInstancia(configuracao["Settings:Instancia"]) != Instancia.Inter)
+        {
+            return ValidateOptionsResult.Success;
+        }
+
+        var falhas = new List<string>();
+        if (!EnderecoApiCondominio.TentarCriar(options.BaseUrl, EnderecoApiCondominio.PermiteHttpLocal(ambiente), out _, out var erro))
+        {
+            falhas.Add(erro!);
+        }
+
+        if (string.IsNullOrWhiteSpace(options.Token))
+        {
+            falhas.Add("APICondominio:Token é obrigatório para a instância Inter.");
+        }
+
+        ValidadorProcessamento.Faixa(options.IntervaloReenvioDefinitivoMinutos, 5, 1440, "APICondominio:IntervaloReenvioDefinitivoMinutos", falhas);
+        ValidadorProcessamento.Faixa(options.EsperaPadrao429Minutos, 1, 1440, "APICondominio:EsperaPadrao429Minutos", falhas);
+        return falhas.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(falhas);
     }
 }
 

@@ -14,6 +14,7 @@ internal static class ValidacaoPartida
         Coletar<ConnectionStringOptions>(servicos, falhas);
         Coletar<ProcessamentoOptions>(servicos, falhas);
         Coletar<ResilienciaOptions>(servicos, falhas);
+        Coletar<APICondominioOptions>(servicos, falhas);
         return falhas.Distinct(StringComparer.Ordinal).ToList();
     }
 

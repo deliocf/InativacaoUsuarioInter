@@ -92,6 +92,37 @@ public sealed class ResilienciaOptions
     public PoliticaDependenciaOptions Replicacao { get; set; } = new();
 }
 
+/// <summary>
+/// Seção <c>APICondominio</c> (feature 003, contracts/configuracao.md §2): destino da entrega no modo Inter.
+/// Ignorada no Condomínio. <see cref="ToString"/> nunca expõe o token.
+/// </summary>
+public sealed class APICondominioOptions
+{
+    public const string Secao = "APICondominio";
+
+    /// <summary>Endereço base da APICondominio (absoluto, <c>https</c>; <c>http://localhost</c> só em Development/Testing).</summary>
+    public string? BaseUrl { get; set; }
+
+    /// <summary>Token enviado em <c>TokenAcesso</c>. Segredo: nunca registrado em log, telemetria ou mensagem de erro.</summary>
+    public string? Token { get; set; }
+
+    /// <summary>Espera, por arquivo, depois de uma recusa definitiva (400/413/conteúdo inválido) ou da fila depois de um 401.</summary>
+    public int IntervaloReenvioDefinitivoMinutos { get; set; } = 60;
+
+    /// <summary>Espera usada quando um 429 chega sem <c>Retry-After</c>.</summary>
+    public int EsperaPadrao429Minutos { get; set; } = 15;
+
+    /// <summary>
+    /// Somente no ambiente <c>Testing</c>: impressão digital SHA-1 do certificado de teste da APICondominio aceito na conexão
+    /// TLS. Ignorada em qualquer outro ambiente (a validação padrão de certificados sempre vale em produção).
+    /// </summary>
+    public string? CertificadoTesteThumbprint { get; set; }
+
+    public override string ToString() =>
+        FormattableString.Invariant(
+            $"BaseUrl={BaseUrl}, Token=***, IntervaloReenvioDefinitivoMinutos={IntervaloReenvioDefinitivoMinutos}, EsperaPadrao429Minutos={EsperaPadrao429Minutos}");
+}
+
 /// <summary>Seção <c>Telemetria</c>.</summary>
 public sealed class TelemetriaOptions
 {

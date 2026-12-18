@@ -10,9 +10,10 @@ using OpenTelemetry.Metrics;
 namespace InativacaoUsuarioInter.Tests.Integration.Telemetria;
 
 /// <summary>
-/// T087 — cobertura total de telemetria (Princípio IV, SC-008, gate 4): toda operação de domínio de US1–US5
-/// tem span com os atributos obrigatórios; nenhum CPF, nome ou senha aparece em spans, métricas, logs técnicos
-/// ou <c>saude.json</c>.
+/// T087 + feature 003 T041 — cobertura total de telemetria (Princípio IV, SC-008, gate 4): toda operação de domínio
+/// tem span com os atributos obrigatórios (a entrega abre <c>replicacao.enviar</c>, <c>ActivityKind.Client</c>); a
+/// dependência da entrega se chama <c>api-condominio</c>; nenhum CPF, nome, senha, token da API ou conteúdo aparece em
+/// spans, métricas, logs técnicos ou <c>saude.json</c>.
 /// </summary>
 public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
 {
@@ -33,6 +34,10 @@ public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
         }
 
         using var ambiente = AmbienteTeste.Criar(bancoInter.StringConexao);
+
+        // A API grava direto na entrada do Condomínio, que processa o arquivo em seguida (ponta a ponta).
+        await using var api = await ApiCondominioFixture.IniciarAsync(ambiente.PastaCondominio("Input"), cancelamento: ct);
+        ambiente.UsarApi(api);
         ambiente.Depositar("a.txt", $"{Cpfs[0]},1,{Nomes[0]}\r\n{Cpfs[1]},2,{Nomes[1]}\r\n{Cpfs[2]},3,{Nomes[2]}\r\n{Cpfs[3]}x,4,{Nomes[3]}\r\n");
         ambiente.Depositar("b.json", "[ { \"cpf\": ");
 
@@ -55,7 +60,7 @@ public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
         telemetria.Coletar();
         var spans = telemetria.Spans;
 
-        foreach (var nome in new[] { "ciclo", "arquivo", "registro", "waccess.ler_estado", "waccess.inativar", "arquivo.mover", "replicacao.copiar" })
+        foreach (var nome in new[] { "ciclo", "arquivo", "registro", "waccess.ler_estado", "waccess.inativar", "arquivo.mover", "replicacao.enviar" })
         {
             Assert.Contains(spans, s => s.DisplayName == nome);
         }
@@ -63,7 +68,18 @@ public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
         Assert.All(spans, s => Assert.NotNull(s.GetTagItem(Instrumentacao.Atributos.Instancia)));
         Exigir(spans, "arquivo", Instrumentacao.Atributos.Arquivo, Instrumentacao.Atributos.ChaveIdempotencia, Instrumentacao.Atributos.Resultado);
         Exigir(spans, "registro", Instrumentacao.Atributos.Arquivo, Instrumentacao.Atributos.ChaveIdempotencia, Instrumentacao.Atributos.Resultado, Instrumentacao.Atributos.Tentativa);
-        Exigir(spans, "replicacao.copiar", Instrumentacao.Atributos.Arquivo, Instrumentacao.Atributos.ChaveIdempotencia, Instrumentacao.Atributos.Resultado, Instrumentacao.Atributos.Tentativa);
+        Exigir(
+            spans,
+            "replicacao.enviar",
+            Instrumentacao.Atributos.Arquivo,
+            Instrumentacao.Atributos.ChaveIdempotencia,
+            Instrumentacao.Atributos.Resultado,
+            Instrumentacao.Atributos.Tentativa,
+            Instrumentacao.Atributos.StatusHttp);
+        Assert.All(spans.Where(s => s.DisplayName == "replicacao.enviar"), s => Assert.Equal(ActivityKind.Client, s.Kind));
+        var dependencias = TagsMetricas(telemetria.Metricas, Instrumentacao.Atributos.Dependencia).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("api-condominio", dependencias);
+        Assert.DoesNotContain("pasta-replicacao", dependencias);
         Exigir(spans, "arquivo.mover", Instrumentacao.Atributos.Arquivo, Instrumentacao.Atributos.ChaveIdempotencia);
         // Feature 002 (T034): o passo B informa as linhas inativadas e as que só receberam a marca de download.
         Exigir(spans, "waccess.inativar", Instrumentacao.Atributos.LinhasAfetadas, Instrumentacao.Atributos.LinhasMarcadasDownload);
@@ -80,7 +96,7 @@ public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
                 .Append(await File.ReadAllTextAsync(Path.Combine(ambiente.DiretorioEstado, "saude.json"), ct))
                 .Append(await File.ReadAllTextAsync(Path.Combine(ambiente.Raiz, "estado-Condominio", "saude.json"), ct)));
 
-        foreach (var sensivel in Cpfs.Concat(Nomes).Append(senha).Append("User ID="))
+        foreach (var sensivel in Cpfs.Concat(Nomes).Append(senha).Append("User ID=").Append(api.Token))
         {
             Assert.DoesNotContain(sensivel, artefatos, StringComparison.Ordinal);
         }
@@ -93,6 +109,23 @@ public sealed class CoberturaTelemetriaTests(SqlServerFixture sql)
             foreach (var atributo in atributos)
             {
                 Assert.True(span.GetTagItem(atributo) is not null, $"Span '{nome}' sem '{atributo}'.");
+            }
+        }
+    }
+
+    private static IEnumerable<string> TagsMetricas(List<Metric> metricas, string chave)
+    {
+        foreach (var metrica in metricas)
+        {
+            foreach (ref readonly var ponto in metrica.GetMetricPoints())
+            {
+                foreach (var tag in ponto.Tags)
+                {
+                    if (tag.Key == chave && tag.Value?.ToString() is { } valor)
+                    {
+                        yield return valor;
+                    }
+                }
             }
         }
     }

@@ -1,0 +1,29 @@
+@page
+@model TrocarSenhaModel
+@{
+    ViewData["Title"] = "Trocar senha";
+}
+<h1>Trocar senha</h1>
+@if (Model.TrocaObrigatoria)
+{
+    <p class="aviso">No primeiro acesso é obrigatório trocar a senha inicial.</p>
+}
+@if (Model.Erros.Count > 0)
+{
+    <ul class="erro" role="alert">
+        @foreach (var erro in Model.Erros)
+        {
+            <li>@erro</li>
+        }
+    </ul>
+}
+<form method="post" class="formulario">
+    <label for="SenhaAtual">Senha atual</label>
+    <input id="SenhaAtual" name="SenhaAtual" type="password" autocomplete="current-password" required />
+    <label for="NovaSenha">Nova senha</label>
+    <input id="NovaSenha" name="NovaSenha" type="password" autocomplete="new-password" required />
+    <label for="Confirmacao">Confirmação</label>
+    <input id="Confirmacao" name="Confirmacao" type="password" autocomplete="new-password" required />
+    <p class="ajuda">@Model.Regras</p>
+    <button type="submit">Trocar senha</button>
+</form>

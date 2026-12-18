@@ -11,7 +11,9 @@ public enum PontoFalha
     AposAppendLog,
     AposGravarPartes,
     AntesRemoverOriginal,
-    AposCopiaTemporaria,
+
+    /// <summary>Feature 003: a APICondominio respondeu 201/200, antes de registrar <c>Entregue</c> no diário.</summary>
+    AposEnvioApi,
 
     /// <summary>Feature 002: após mover um arquivo de uma pasta antiga (migração, FR-004).</summary>
     AposMoverLegado,

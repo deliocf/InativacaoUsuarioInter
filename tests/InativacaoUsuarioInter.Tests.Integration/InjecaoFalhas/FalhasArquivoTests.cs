@@ -44,7 +44,7 @@ public sealed class FalhasArquivoTests(SqlServerFixture sql)
     public async Task Fila_Output_sem_permissao_mantem_o_original_na_entrada_sem_perda_nem_duplicacao()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, cancelamento: ct, comApi: true);
         await cenario.Banco.InserirUsuarioAsync("22222222222", 0, cancelamento: ct);
         var output = cenario.Ambiente.Pasta("Output");
         Directory.CreateDirectory(output);

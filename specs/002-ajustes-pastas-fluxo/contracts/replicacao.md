@@ -4,6 +4,8 @@
 **Substitui**: `specs/001-inativacao-usuarios-waccess/contracts/replicacao.md`.
 **Teste de contrato**: `tests/InativacaoUsuarioInter.Tests.Contract/Replicacao/*`.
 
+> **Substituído no modo Inter (feature 003)**: o Inter não grava mais em `{FolderPathCondominio}/Input`. O protocolo de escrita descrito abaixo (cópia temporária + renomeação na pasta do Condomínio) foi substituído pela entrega via APICondominio em [`specs/003-api-condominio/contracts/entrega-inter.md`](../../003-api-condominio/contracts/entrega-inter.md). Continuam valendo a fila `{FolderPathInter}/Output`, o diário de entregas, a reconciliação e a limpeza; quem grava no `Input` do Condomínio agora é a APICondominio.
+
 ## O que é entregue
 
 Uma cópia **byte a byte** de cada arquivo da fila de saída `{FolderPathInter}/Output` ainda não entregue (o original inteiro ou a parte `__sucesso-`), colocada em `{FolderPathCondominio}/Input/`. O formato é o de `specs/001-inativacao-usuarios-waccess/contracts/arquivos-entrada.md`, então o Condomínio processa o arquivo como qualquer outra entrada.

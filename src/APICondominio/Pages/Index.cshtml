@@ -1,0 +1,24 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Enviar arquivo";
+}
+<h1>Enviar arquivo</h1>
+@if (Model.Aviso is not null)
+{
+    <p class="aviso" role="status">@Model.Aviso</p>
+}
+@if (Model.Mensagem is not null)
+{
+    <p class="@(Model.Sucesso ? "aviso" : "erro")" role="status">@Model.Mensagem</p>
+}
+<form method="post" enctype="multipart/form-data" class="formulario">
+    <label for="Arquivo">Arquivo (.txt ou .json)</label>
+    <input id="Arquivo" name="Arquivo" type="file" accept=".txt,.json" />
+    @if (Model.NomeSelecionado is not null)
+    {
+        <p class="ajuda">Arquivo selecionado: @Model.NomeSelecionado</p>
+    }
+    <button type="submit">Enviar arquivo</button>
+</form>
+<p><a asp-page="/Saude/Detalhe">Estado do serviço</a></p>

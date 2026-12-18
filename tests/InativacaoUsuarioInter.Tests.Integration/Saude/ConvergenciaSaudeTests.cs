@@ -65,7 +65,7 @@ public sealed class ConvergenciaSaudeTests(SqlServerFixture sql)
         var ct = TestContext.Current.CancellationToken;
         using var telemetria = new ColetorTelemetria();
         await using var proxy = ProxyTcpFalhas.Iniciar(sql.Host, sql.Porta);
-        await using var cenario = await Cenario.CriarAsync(sql, conexao: b => b.StringConexaoVia(proxy.Porta), cancelamento: ct);
+        await using var cenario = await Cenario.CriarAsync(sql, conexao: b => b.StringConexaoVia(proxy.Porta), cancelamento: ct, comApi: true);
 
         await cenario.CicloAsync(ct);
         Assert.Equal("Saudavel", Saude(cenario.Ambiente).GetProperty("status").GetString());
