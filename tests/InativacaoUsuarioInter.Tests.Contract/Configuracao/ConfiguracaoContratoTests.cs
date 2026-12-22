@@ -46,6 +46,9 @@ public sealed class ConfiguracaoContratoTests
         Assert.Equal("<TOKEN>", api.GetProperty("Token").GetString());
         Assert.Equal(60, api.GetProperty("IntervaloReenvioDefinitivoMinutos").GetInt32());
         Assert.Contains("SOMENTE_NA_INSTANCIA_CONDOMINIO", raiz.GetProperty("SharePointFolder").GetProperty("FolderPathCondominio").GetString(), StringComparison.Ordinal);
+
+        // T105: timeout de conexão do cliente api-condominio (contracts/configuracao.md §2).
+        Assert.Equal(15, raiz.GetProperty("Resiliencia").GetProperty("Replicacao").GetProperty("TimeoutConexaoSegundos").GetInt32());
     }
 
     [Fact]

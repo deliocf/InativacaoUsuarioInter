@@ -1,6 +1,13 @@
+using System.Diagnostics;
 using System.Net;
+using APICondominio.Identidade;
+using APICondominio.Recebimento;
 using APICondominio.Tests.Comum;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry.Trace;
 
 namespace APICondominio.Tests.Integration;
 
@@ -63,6 +70,154 @@ public sealed class IdentidadeTests
                 await partida.DisposeAsync();
             }
         }
+    }
+
+    [Theory]
+    [InlineData(true)] // queda depois de migrar: base completa, nenhuma migração pendente
+    [InlineData(false)] // queda na primeira partida: só a tabela da trava existe
+    public async Task T127_trava_orfa_do_EF_Core_eh_removida_e_a_partida_termina(bool baseCompleta)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var raiz = NovaRaiz();
+        if (baseCompleta)
+        {
+            await using var primeira = await FabricaApi.IniciarAsync(raiz: raiz, cancelamento: ct);
+            await GravarTravaAsync(primeira.DiretorioDados);
+            await primeira.PararAsync();
+            await using var segunda = await PartirComPrazoAsync(raiz, ct);
+            await ConferirAsync(segunda);
+        }
+        else
+        {
+            await GravarTravaAsync(Path.Combine(raiz, "dados"));
+            await using var api = await PartirComPrazoAsync(raiz, ct);
+            await ConferirAsync(api);
+        }
+
+        static Task<FabricaApi> PartirComPrazoAsync(string raiz, CancellationToken ct) =>
+            FabricaApi.IniciarAsync(raiz: raiz, cancelamento: ct).WaitAsync(TimeSpan.FromSeconds(20), ct);
+
+        static async Task ConferirAsync(FabricaApi api)
+        {
+            Assert.Equal("Admin", Assert.Single(await UsuariosAsync(api)).Nome);
+            Assert.Equal(0, await TravasAsync(api.DiretorioDados));
+            Assert.Contains(api.Logs.Entradas, e => e.StartsWith("Warning", StringComparison.Ordinal) && e.Contains("Trava de migração", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task T127_trava_de_uma_partida_em_andamento_eh_respeitada_ate_ela_terminar()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var raiz = NovaRaiz();
+        var dados = Path.Combine(raiz, "dados");
+        await GravarTravaAsync(dados);
+        Task<FabricaApi> partida;
+
+        // Outra partida migrando: ela segura o arquivo de trava enquanto estiver viva, e a linha do EF Core é dela.
+        await using (SegurarTrava(dados))
+        {
+            partida = FabricaApi.IniciarAsync(raiz: raiz, cancelamento: ct);
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            Assert.False(partida.IsCompleted);
+            Assert.Equal(1, await TravasAsync(dados));
+        }
+
+        await using var api = await partida.WaitAsync(TimeSpan.FromSeconds(20), ct);
+        Assert.Single(await UsuariosAsync(api));
+        Assert.Equal(0, await TravasAsync(dados));
+    }
+
+    [Fact]
+    public async Task T127_outra_partida_que_nao_termina_impede_a_partida_no_prazo_com_a_causa()
+    {
+        var raiz = NovaRaiz();
+        var dados = Path.Combine(raiz, "dados");
+        Directory.CreateDirectory(dados);
+        var spans = new ColecaoSegura<Activity>();
+        await using var outra = SegurarTrava(dados);
+
+        var excecao = await FalharPartidaAsync(raiz, spans, null, TestContext.Current.CancellationToken);
+
+        Assert.Contains("outra partida", excecao.Message, StringComparison.Ordinal);
+        AssertSeedTransitorio(spans);
+    }
+
+    private static FileStream SegurarTrava(string dados) => new(
+        Path.Combine(dados, "database.db" + TravaMigracao.Sufixo), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    [Fact]
+    public async Task T127_migracao_parada_impede_a_partida_no_prazo_com_a_causa_sem_o_caminho()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var raiz = NovaRaiz();
+        var spans = new ColecaoSegura<Activity>();
+        using var ponto = new PontoFalhaControlado();
+        ponto.Travar(PontoFalhaApi.MigracaoBase);
+
+        var excecao = await FalharPartidaAsync(raiz, spans, ponto, ct);
+
+        Assert.Contains("disco", excecao.Message, StringComparison.Ordinal);
+        AssertSeedTransitorio(spans);
+    }
+
+    private static string NovaRaiz() => Path.Combine(Path.GetTempPath(), "apicondominio-testes", Guid.NewGuid().ToString("N")[..12]);
+
+    private static async Task<TimeoutException> FalharPartidaAsync(
+        string raiz, ColecaoSegura<Activity> spans, IPontoFalhaApi? ponto, CancellationToken ct)
+    {
+        var cronometro = Stopwatch.StartNew();
+        var excecao = await Assert.ThrowsAsync<TimeoutException>(() => FabricaApi.IniciarAsync(
+            o =>
+            {
+                o.Configuracao["Armazenamento:TimeoutMigracaoSegundos"] = "1";
+                o.Servicos = s =>
+                {
+                    s.ConfigureOpenTelemetryTracerProvider(t => t.AddInMemoryExporter(spans));
+                    if (ponto is not null)
+                    {
+                        s.AddSingleton(ponto);
+                    }
+                };
+            },
+            raiz,
+            cancelamento: ct).WaitAsync(TimeSpan.FromSeconds(20), ct));
+
+        Assert.InRange(cronometro.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(15));
+        Assert.Contains("Armazenamento:TimeoutMigracaoSegundos", excecao.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(raiz, excecao.Message, StringComparison.OrdinalIgnoreCase);
+        return excecao;
+    }
+
+    private static void AssertSeedTransitorio(ColecaoSegura<Activity> spans)
+    {
+        var seed = Assert.Single(spans.Copia(), s => s.DisplayName == "identidade.seed");
+        Assert.Equal("transitoria", seed.GetTagItem("resultado"));
+        Assert.Equal(nameof(TimeoutException), seed.GetTagItem("status_detalhado"));
+    }
+
+    /// <summary>Deixa a linha que o EF Core grava ao migrar, como depois de uma queda do processo no meio da migração.</summary>
+    private static async Task GravarTravaAsync(string dados)
+    {
+        Directory.CreateDirectory(dados);
+        await using var conexao = new SqliteConnection($"Data Source={Path.Combine(dados, "database.db")};Pooling=False");
+        await conexao.OpenAsync(TestContext.Current.CancellationToken);
+        await using var comando = conexao.CreateCommand();
+        comando.CommandText = """
+            CREATE TABLE IF NOT EXISTS "__EFMigrationsLock" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK___EFMigrationsLock" PRIMARY KEY, "Timestamp" TEXT NOT NULL);
+            INSERT INTO "__EFMigrationsLock" ("Id", "Timestamp") VALUES (1, '2026-12-19 00:00:00+00:00');
+            """;
+        await comando.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task<long> TravasAsync(string dados)
+    {
+        await using var conexao = new SqliteConnection($"Data Source={Path.Combine(dados, "database.db")};Pooling=False;Mode=ReadOnly");
+        await conexao.OpenAsync(TestContext.Current.CancellationToken);
+        await using var comando = conexao.CreateCommand();
+        comando.CommandText = "SELECT COUNT(*) FROM \"__EFMigrationsLock\";";
+        return (long)(await comando.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
     }
 
     [Fact]
@@ -213,6 +368,100 @@ public sealed class IdentidadeTests
         Assert.Equal(HttpStatusCode.Redirect, antiga.StatusCode);
         Assert.StartsWith("/Login", antiga.Headers.Location!.PathAndQuery(), StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task T122_nova_senha_e_fim_da_troca_obrigatoria_sao_gravados_numa_unica_atualizacao()
+    {
+        await using var api = await FabricaApi.IniciarAsync(cancelamento: TestContext.Current.CancellationToken);
+        using var navegador = new NavegadorTeste(api);
+        using (var login = await navegador.EntrarAsync())
+        {
+            Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+        }
+
+        var antes = Atualizacoes(api);
+        using var troca = await navegador.TrocarSenhaAsync(NavegadorTeste.SenhaInicial, NovaSenha);
+
+        Assert.Equal(HttpStatusCode.Redirect, troca.StatusCode);
+        Assert.Equal(0, Assert.Single(await UsuariosAsync(api)).Troca);
+        Assert.Equal(1, Atualizacoes(api) - antes);
+    }
+
+    [Fact]
+    public async Task T122_troca_recusada_mantem_a_senha_e_a_troca_obrigatoria()
+    {
+        await using var api = await FabricaApi.IniciarAsync(cancelamento: TestContext.Current.CancellationToken);
+        using var navegador = new NavegadorTeste(api);
+        using (await navegador.EntrarAsync())
+        {
+        }
+
+        var antes = Assert.Single(await UsuariosAsync(api));
+        using var recusada = await navegador.TrocarSenhaAsync("SenhaErrada@1", NovaSenha);
+
+        Assert.Equal(HttpStatusCode.OK, recusada.StatusCode);
+        Assert.Equal(antes, Assert.Single(await UsuariosAsync(api)));
+        Assert.Equal(1, antes.Troca);
+    }
+
+    [Fact]
+    public async Task T126_em_diretorio_virtual_os_redirecionamentos_ficam_dentro_da_aplicacao()
+    {
+        // Como no IIS com a aplicação em https://host/APICondominio/: o servidor entrega o PathBase já separado.
+        const string baseVirtual = "/APICondominio";
+        await using var api = await FabricaApi.IniciarAsync(
+            o => o.Servicos = s => s.AddSingleton<IStartupFilter>(new DiretorioVirtual(baseVirtual)),
+            cancelamento: TestContext.Current.CancellationToken);
+        using var navegador = new NavegadorTeste(api);
+
+        using (var login = await navegador.PostAsync(baseVirtual + "/Login", [new("Usuario", "Admin"), new("Senha", NavegadorTeste.SenhaInicial)]))
+        {
+            Assert.Equal(baseVirtual + "/TrocarSenha", login.Headers.Location?.OriginalString);
+        }
+
+        using (var troca = await navegador.PostAsync(
+            baseVirtual + "/TrocarSenha",
+            [new("SenhaAtual", NavegadorTeste.SenhaInicial), new("NovaSenha", NovaSenha), new("Confirmacao", NovaSenha)]))
+        {
+            Assert.Equal(baseVirtual + "/", troca.Headers.Location?.OriginalString);
+        }
+
+        using (var jaAutenticado = await navegador.GetAsync(baseVirtual + "/Login"))
+        {
+            Assert.Equal(baseVirtual + "/", jaAutenticado.Headers.Location?.OriginalString);
+        }
+
+        using (var inicio = await navegador.GetAsync(baseVirtual + "/"))
+        {
+            Assert.Equal(HttpStatusCode.OK, inicio.StatusCode);
+        }
+
+        using var outro = new NavegadorTeste(api);
+        using (var comNova = await outro.PostAsync(baseVirtual + "/Login", [new("Usuario", "Admin"), new("Senha", NovaSenha)]))
+        {
+            Assert.Equal(baseVirtual + "/", comNova.Headers.Location?.OriginalString);
+        }
+
+        // Endereço de retorno de outro site continua recusado.
+        using var terceiro = new NavegadorTeste(api);
+        using var externo = await terceiro.PostAsync(
+            baseVirtual + "/Login?returnUrl=https%3A%2F%2Fexemplo.invalid%2F", [new("Usuario", "Admin"), new("Senha", NovaSenha)]);
+        Assert.Equal(baseVirtual + "/", externo.Headers.Location?.OriginalString);
+    }
+
+    private sealed class DiretorioVirtual(string caminho) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.UsePathBase(caminho);
+            app.UseRouting();
+            next(app);
+        };
+    }
+
+    private static int Atualizacoes(FabricaApi api) =>
+        api.Logs.Entradas.Count(e => e.Contains("Executed DbCommand", StringComparison.Ordinal)
+            && e.Contains("UPDATE \"AspNetUsers\"", StringComparison.Ordinal));
 
     [Fact]
     public async Task Sair_encerra_a_sessao()

@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text;
+using APICondominio.Recebimento;
 using APICondominio.Tests.Comum;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace APICondominio.Tests.Integration;
 
@@ -83,6 +85,24 @@ public sealed class UploadTests
     }
 
     [Fact]
+    public async Task T082_muito_acima_do_limite_mostra_GRANDE_DEMAIS_e_audita_sem_gravar()
+    {
+        var (api, navegador) = await AutenticadoAsync(o => o.Configuracao["Recebimento:TamanhoMaximoBytes"] = "2048");
+        await using var _ = api;
+        using var __ = navegador;
+
+        // Acima do limite da requisição (TamanhoMaximoBytes + 64 KiB): a leitura do formulário falha antes do arquivo.
+        using var resposta = await navegador.EnviarArquivoAsync("enorme.txt", new byte[2048 + 65_536 + 4096]);
+
+        Assert.Equal(HttpStatusCode.OK, resposta.StatusCode);
+        Assert.Contains("Arquivo maior que o limite de 2 KB.", await NavegadorTeste.HtmlAsync(resposta), StringComparison.Ordinal);
+        Assert.Empty(api.ArquivosEntrada());
+        var linha = Assert.Single(api.LerAuditoria());
+        Assert.Contains("| upload | usuario=Admin |", linha, StringComparison.Ordinal);
+        Assert.EndsWith("resultado=GRANDE_DEMAIS", linha, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Sem_sessao_com_troca_pendente_ou_sem_antiforgery_nao_grava()
     {
         await using var api = await FabricaApi.IniciarAsync(cancelamento: TestContext.Current.CancellationToken);
@@ -116,9 +136,102 @@ public sealed class UploadTests
         using var semToken = await navegador.EnviarArquivoAsync("a.txt", "x"u8.ToArray(), comToken: false);
         Assert.Equal(HttpStatusCode.BadRequest, semToken.StatusCode);
 
+        // Sem efeito no destino; a tentativa do usuário autenticado é auditada em melhor esforço (T101, SC-007a).
         Assert.Empty(api.ArquivosEntrada());
-        Assert.Empty(api.LerAuditoria());
+        Assert.Equal(["upload | usuario=Admin | arquivo=- | sha256=- | resultado=INVALIDO"], api.LerAuditoria().Select(SemPrefixo));
     }
+
+    [Theory]
+    [InlineData("text/plain", "x")]
+    [InlineData(null, "")]
+    [InlineData("application/json", "{}")]
+    public async Task T099_POST_sem_conteudo_de_formulario_responde_400_sem_gravar(string? tipo, string corpo)
+    {
+        var (api, navegador) = await AutenticadoAsync();
+        await using var _ = api;
+        using var __ = navegador;
+        using var conteudo = new StringContent(corpo);
+        conteudo.Headers.ContentType = tipo is null ? null : new System.Net.Http.Headers.MediaTypeHeaderValue(tipo);
+
+        using var resposta = await navegador.Cliente.PostAsync(new Uri(api.BaseHttps, "/"), conteudo, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.BadRequest, resposta.StatusCode);
+        Assert.Empty(api.ArquivosEntrada());
+        Assert.Equal(["upload | usuario=Admin | arquivo=- | sha256=- | resultado=INVALIDO"], api.LerAuditoria().Select(SemPrefixo));
+        AssertTelemetriaUpload(api, "definitiva", "ANTIFORGERY_INVALIDO", "INVALIDO");
+    }
+
+    [Fact]
+    public async Task T113_formulario_acima_do_limite_sem_token_nao_grava_e_audita_GRANDE_DEMAIS()
+    {
+        var (api, navegador) = await AutenticadoAsync(o => o.Configuracao["Recebimento:TamanhoMaximoBytes"] = "2048");
+        await using var _ = api;
+        using var __ = navegador;
+
+        // Sem token e acima do limite da requisição: o token não pode ser lido; nada é gravado e a tentativa é auditada.
+        using var resposta = await navegador.EnviarArquivoAsync("enorme.txt", new byte[2048 + 65_536 + 4096], comToken: false);
+
+        Assert.Equal(HttpStatusCode.OK, resposta.StatusCode);
+        Assert.Contains("Arquivo maior que o limite de 2 KB.", await NavegadorTeste.HtmlAsync(resposta), StringComparison.Ordinal);
+        Assert.Empty(api.ArquivosEntrada());
+        Assert.Equal(["upload | usuario=Admin | arquivo=- | sha256=- | resultado=GRANDE_DEMAIS"], api.LerAuditoria().Select(SemPrefixo));
+    }
+
+    [Fact]
+    public async Task T107_recusa_por_antiforgery_tem_span_raiz_e_metrica()
+    {
+        var (api, navegador) = await AutenticadoAsync();
+        await using var _ = api;
+        using var __ = navegador;
+
+        using var resposta = await navegador.EnviarArquivoAsync("a.txt", "x"u8.ToArray(), comToken: false);
+
+        Assert.Equal(HttpStatusCode.BadRequest, resposta.StatusCode);
+        AssertTelemetriaUpload(api, "definitiva", "ANTIFORGERY_INVALIDO", "INVALIDO");
+    }
+
+    [Fact]
+    public async Task T100_excecao_inesperada_no_upload_grava_auditoria_FALHA_sem_arquivo_final()
+    {
+        using var ponto = new PontoFalhaControlado();
+        var (api, navegador) = await AutenticadoAsync(o => o.Servicos = s => s.AddSingleton<IPontoFalhaApi>(ponto));
+        await using var _ = api;
+        using var __ = navegador;
+        ponto.SimularQueda();
+
+        using var resposta = await navegador.EnviarArquivoAsync("queda.txt", "12345678901;1;Maria"u8.ToArray());
+
+        Assert.Equal(HttpStatusCode.InternalServerError, resposta.StatusCode);
+
+        // A queda simulada é depois do temporário (como um crash): o nome final nunca aparece; o temporário é limpo na partida.
+        Assert.All(api.ArquivosEntrada(), a => Assert.EndsWith(GravadorDestino.SufixoTemporario, a, StringComparison.Ordinal));
+        var linha = Assert.Single(api.LerAuditoria());
+        Assert.Contains("| upload | usuario=Admin | arquivo=queda.txt |", linha, StringComparison.Ordinal);
+        Assert.EndsWith("resultado=FALHA", linha, StringComparison.Ordinal);
+        var span = AssertTelemetriaUpload(api, "transitoria", "ERRO_INTERNO", "FALHA");
+        Assert.Equal("queda.txt", span.GetTagItem("arquivo"));
+
+        // T120: o código mostrado na página de erro localiza o trace do upload.
+        Assert.Contains($"<code>{span.TraceId.ToHexString()}</code>", await NavegadorTeste.HtmlAsync(resposta), StringComparison.Ordinal);
+    }
+
+    /// <summary>Princípio IV (T107): todo POST de upload tem span raiz com resultado e entra nas métricas.</summary>
+    private static System.Diagnostics.Activity AssertTelemetriaUpload(FabricaApi api, string classe, string status, string resultado)
+    {
+        api.ColetarTelemetria();
+        var span = Assert.Single(api.Spans.Copia(), s => s.DisplayName == "recebimento.upload");
+        Assert.Null(span.Parent);
+        Assert.Equal("upload", span.GetTagItem("canal"));
+        Assert.Equal("apicondominio", span.GetTagItem("instancia"));
+        Assert.Equal(classe, span.GetTagItem("resultado"));
+        Assert.Equal(status, span.GetTagItem("status_detalhado"));
+        Assert.True(MetricasTeste.Tem(api, "recebimentos", "upload", resultado));
+        Assert.True(MetricasTeste.Tem(api, "recebimento.duracao", "upload", resultado));
+        return span;
+    }
+
+    /// <summary>Linha de auditoria sem o carimbo de data e hora.</summary>
+    private static string SemPrefixo(string linha) => linha[(linha.IndexOf(" | ", StringComparison.Ordinal) + 3)..];
 
     [Fact]
     public async Task Mesmo_nome_e_conteudo_ja_havia_sido_recebido_e_outro_conteudo_eh_conflito_com_o_original_intacto()

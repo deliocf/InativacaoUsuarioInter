@@ -14,8 +14,20 @@ internal static class AmbientesTeste
         ambiente.IsDevelopment() || ambiente.IsEnvironment("Testing");
 }
 
-/// <summary><c>InputFolder:*</c>: caminho absoluto; ausente só é aceito com <c>CriarSeAusente=true</c>.</summary>
-internal sealed class ValidadorInputFolder : IValidateOptions<InputFolderOptions>
+/// <summary>Pasta publicada da aplicação: content root e, se houver, web root (FR-015, FR-016, FR-027).</summary>
+internal static class PastaPublicada
+{
+    public static bool Contem(IHostEnvironment ambiente, string caminho) =>
+        (!string.IsNullOrWhiteSpace(ambiente.ContentRootPath) && ValidadorArmazenamento.Contido(caminho, ambiente.ContentRootPath))
+        || (ambiente is IWebHostEnvironment web && !string.IsNullOrWhiteSpace(web.WebRootPath)
+            && ValidadorArmazenamento.Contido(caminho, web.WebRootPath));
+}
+
+/// <summary>
+/// <c>InputFolder:*</c>: caminho absoluto e fora da pasta publicada. A existência da pasta é conferida em
+/// <see cref="InicializacaoAplicacao"/>: a validação de options é síncrona e não aceita prazo (T124, Princípio II).
+/// </summary>
+internal sealed class ValidadorInputFolder(IHostEnvironment ambiente) : IValidateOptions<InputFolderOptions>
 {
     public ValidateOptionsResult Validate(string? name, InputFolderOptions options)
     {
@@ -30,10 +42,10 @@ internal sealed class ValidadorInputFolder : IValidateOptions<InputFolderOptions
             return ValidateOptionsResult.Fail("InputFolder:Path deve ser um caminho absoluto.");
         }
 
-        if (!options.CriarSeAusente && !Directory.Exists(options.Path))
+        if (PastaPublicada.Contem(ambiente, options.Path))
         {
-            return ValidateOptionsResult.Fail(
-                "InputFolder:Path não existe. Crie a pasta ou defina InputFolder:CriarSeAusente=true.");
+            // Os arquivos recebidos nunca podem ser servidos pela web (FR-015, FR-027, T081).
+            return ValidateOptionsResult.Fail("InputFolder:Path não pode ficar dentro da pasta publicada da aplicação (site ou wwwroot).");
         }
 
         return ValidateOptionsResult.Success;
@@ -64,8 +76,12 @@ internal sealed class ValidadorAutenticacao(IHostEnvironment ambiente) : IValida
     }
 }
 
-/// <summary><c>Armazenamento:*</c>: diretório absoluto, fora de <c>InputFolder:Path</c>; busy_timeout na faixa.</summary>
-internal sealed class ValidadorArmazenamento(IOptions<InputFolderOptions> entrada) : IValidateOptions<ArmazenamentoOptions>
+/// <summary>
+/// <c>Armazenamento:*</c>: diretório absoluto, fora da pasta publicada e sem contenção com <c>InputFolder:Path</c> em
+/// nenhum sentido; busy_timeout na faixa.
+/// </summary>
+internal sealed class ValidadorArmazenamento(IOptions<InputFolderOptions> entrada, IHostEnvironment ambiente)
+    : IValidateOptions<ArmazenamentoOptions>
 {
     public ValidateOptionsResult Validate(string? name, ArmazenamentoOptions options)
     {
@@ -75,15 +91,37 @@ internal sealed class ValidadorArmazenamento(IOptions<InputFolderOptions> entrad
         {
             falhas.Add("Armazenamento:DiretorioDados deve ser um caminho absoluto.");
         }
-        else if (entrada.Value.Path is { } pastaEntrada
-            && Path.IsPathFullyQualified(pastaEntrada)
-            && Contido(options.DiretorioEfetivo, pastaEntrada))
+        else if (PastaPublicada.Contem(ambiente, options.DiretorioEfetivo))
         {
-            falhas.Add("Armazenamento:DiretorioDados não pode ficar dentro de InputFolder:Path.");
+            // Base de usuários, chaves e auditoria nunca podem ser servidas pela web (FR-015, FR-016, T081).
+            falhas.Add("Armazenamento:DiretorioDados não pode ficar dentro da pasta publicada da aplicação (site ou wwwroot).");
+        }
+        else if (entrada.Value.Path is { } pastaEntrada && Path.IsPathFullyQualified(pastaEntrada))
+        {
+            if (Contido(options.DiretorioEfetivo, pastaEntrada))
+            {
+                falhas.Add("Armazenamento:DiretorioDados não pode ficar dentro de InputFolder:Path.");
+            }
+            else if (Contido(pastaEntrada, options.DiretorioEfetivo))
+            {
+                // A auditoria (DiretorioDados\Logs) fica fora de InputFolder:Path (FR-031, T081).
+                falhas.Add("InputFolder:Path não pode ficar dentro de Armazenamento:DiretorioDados.");
+            }
         }
 
-        Faixas.Validar(options.SqliteBusyTimeoutMs, 100, 60_000, "Armazenamento:SqliteBusyTimeoutMs", falhas);
+        ValidarFaixas(options, falhas);
         return Faixas.Resultado(falhas);
+    }
+
+    /// <summary>Faixas numéricas, conferidas também pelo comando de recuperação, que não constrói o servidor (T131).</summary>
+    internal static void ValidarFaixas(ArmazenamentoOptions options, List<string> falhas)
+    {
+        Faixas.Validar(options.SqliteBusyTimeoutMs, 100, 60_000, "Armazenamento:SqliteBusyTimeoutMs", falhas);
+        Faixas.Validar(options.TimeoutMigracaoSegundos, 1, 600, "Armazenamento:TimeoutMigracaoSegundos", falhas);
+        Faixas.Validar(options.TimeoutAuditoriaSegundos, 1, 60, "Armazenamento:TimeoutAuditoriaSegundos", falhas);
+        Faixas.Validar(options.FilaMaximaAuditoria, 1, 10_000, "Armazenamento:FilaMaximaAuditoria", falhas);
+        Faixas.Validar(options.MaxAcessosBase, 1, 256, "Armazenamento:MaxAcessosBase", falhas);
+        Faixas.Validar(options.FilaMaximaBase, 0, 10_000, "Armazenamento:FilaMaximaBase", falhas);
     }
 
     /// <summary>Indica se <paramref name="caminho"/> é <paramref name="raiz"/> ou fica dentro dela.</summary>
@@ -103,12 +141,15 @@ internal sealed class ValidadorRecebimento : IValidateOptions<RecebimentoOptions
     {
         ArgumentNullException.ThrowIfNull(options);
         var falhas = new List<string>();
+        // O web.config não limita o corpo (maxAllowedContentLength no máximo do IIS): o 413 é sempre da aplicação, com
+        // auditoria, para qualquer valor desta faixa (R-05, T098).
         Faixas.Validar(options.TamanhoMaximoBytes, 1024, 16 * 1_048_576, "Recebimento:TamanhoMaximoBytes", falhas);
         Faixas.Validar(options.MaxConcorrencia, 1, 256, "Recebimento:MaxConcorrencia", falhas);
         Faixas.Validar(options.FilaMaxima, 0, 1024, "Recebimento:FilaMaxima", falhas);
         Faixas.Validar(options.LimpezaIntervaloMinutos, 5, 1440, "Recebimento:LimpezaIntervaloMinutos", falhas);
         Faixas.Validar(options.IdadeMinimaTemporarioMinutos, 5, 1440, "Recebimento:IdadeMinimaTemporarioMinutos", falhas);
         Faixas.Validar(options.RetryAfterSobrecargaSegundos, 1, 300, "Recebimento:RetryAfterSobrecargaSegundos", falhas);
+        Faixas.Validar(options.TimeoutRecepcaoSegundos, 1, 300, "Recebimento:TimeoutRecepcaoSegundos", falhas);
         return Faixas.Resultado(falhas);
     }
 }
@@ -188,6 +229,51 @@ internal sealed class ValidadorResilienciaDestino : IValidateOptions<Resiliencia
         Faixas.Validar(options.Circuito.JanelaSegundos, 1, 600, prefixo + "Circuito:JanelaSegundos", falhas);
         Faixas.Validar(options.Circuito.MinimoChamadas, 2, 100, prefixo + "Circuito:MinimoChamadas", falhas);
         Faixas.Validar(options.Circuito.PausaSegundos, 1, 3600, prefixo + "Circuito:PausaSegundos", falhas);
+        return Faixas.Resultado(falhas);
+    }
+}
+
+/// <summary>Faixa de <c>Saude:TimeoutSegundos</c>.</summary>
+internal sealed class ValidadorSaude : IValidateOptions<SaudeOptions>
+{
+    public ValidateOptionsResult Validate(string? name, SaudeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var falhas = new List<string>();
+        Faixas.Validar(options.TimeoutSegundos, 1, 60, "Saude:TimeoutSegundos", falhas);
+        return Faixas.Resultado(falhas);
+    }
+}
+
+/// <summary>
+/// <c>Desligamento:TimeoutSegundos</c> (T132): cobre pelo menos um recebimento inteiro, para que parar a aplicação não corte um
+/// envio saudável. O máximo fica abaixo do maior <c>shutdownTimeLimit</c> aceito pelo módulo do IIS (600 s).
+/// </summary>
+internal sealed class ValidadorDesligamento(
+    IOptions<RecebimentoOptions> recebimento, IOptions<ResilienciaDestinoOptions> destino, IOptions<ArmazenamentoOptions> armazenamento)
+    : IValidateOptions<DesligamentoOptions>
+{
+    public ValidateOptionsResult Validate(string? name, DesligamentoOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var falhas = new List<string>();
+        Faixas.Validar(options.TimeoutSegundos, 1, 590, "Desligamento:TimeoutSegundos", falhas);
+        try
+        {
+            var minimo = recebimento.Value.TimeoutRecepcaoSegundos + destino.Value.TimeoutOperacaoSegundos
+                + armazenamento.Value.TimeoutAuditoriaSegundos;
+            if (options.TimeoutSegundos < minimo)
+            {
+                falhas.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Desligamento:TimeoutSegundos deve ser pelo menos {minimo} (valor informado: {options.TimeoutSegundos}): a soma de Recebimento:TimeoutRecepcaoSegundos, Resiliencia:Destino:TimeoutOperacaoSegundos e Armazenamento:TimeoutAuditoriaSegundos."));
+            }
+        }
+        catch (OptionsValidationException)
+        {
+            // A seção inválida é informada pelo próprio validador, na mesma partida.
+        }
+
         return Faixas.Resultado(falhas);
     }
 }

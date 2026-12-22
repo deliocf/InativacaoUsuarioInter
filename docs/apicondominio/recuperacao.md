@@ -28,6 +28,7 @@ APICondominio.exe gerar-base-recuperacao --saida "D:\RecuperacaoAPICondominio\da
 - Ele cria a base com as migrações atuais e só o `Admin` (senha em hash, troca obrigatória).
 - Ele recusa um arquivo de saída que já exista (código de saída 1). A senha nunca aparece na saída.
 - Código de saída 0 = sucesso.
+- O prazo é de 60 s (`Armazenamento:TimeoutMigracaoSegundos`), inclusive para alcançar a pasta de `--saida`. Se ela estiver num compartilhamento que não responde, o comando termina com código 1, cita a chave e não deixa arquivo. Se a mensagem pedir para apagar um arquivo incompleto, apague-o antes de repetir: ele não serve para restauração.
 
 Guarde o arquivo gerado em local restrito à equipe autorizada, por exemplo um cofre de arquivos com acesso auditado. Ele dá acesso inicial à interface web.
 
@@ -36,7 +37,9 @@ Guarde o arquivo gerado em local restrito à equipe autorizada, por exemplo um c
 1. **Parar** o site e o pool de aplicativos da APICondominio (Gerenciador do IIS ou `Stop-WebSite` / `Stop-WebAppPool`).
 2. **Fazer backup** da base atual. O padrão do diretório de dados é `%ProgramData%\APICondominio` (`Armazenamento:DiretorioDados`):
    - copie `database.db` para `database.db.bak-<AAAAMMDD-HHMM>`;
+   - se existir `database.db-journal` (transação interrompida, por exemplo numa queda do servidor), copie-o para o backup junto com a base e remova-o. Se ele ficar ao lado da cópia de recuperação, o SQLite o aplicaria a ela na abertura;
    - se existirem `database.db-wal` ou `database.db-shm` (sobras de versões antigas), copie-os para o backup junto com a base e remova-os.
+   - `database.db.migracao` é só uma trava vazia: não precisa de backup e pode ficar onde está.
 3. **Substituir**: copie a cópia de recuperação para `<DiretorioDados>\database.db`. A conta do pool de aplicativos (`IIS AppPool\<pool>`) precisa ter leitura e gravação no arquivo, como na instalação.
 4. **Iniciar** o pool de aplicativos e o site.
 

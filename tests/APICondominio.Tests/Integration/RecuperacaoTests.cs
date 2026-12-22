@@ -2,9 +2,13 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using APICondominio.Identidade;
+using APICondominio.Recebimento;
 using APICondominio.Tests.Comum;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace APICondominio.Tests.Integration;
@@ -138,6 +142,136 @@ public sealed class RecuperacaoTests : IDisposable
 
         var span = Assert.Single(copia, a => a.DisplayName == "identidade.gerar_recuperacao" && a.TagObjects.Any(t => t.Value is "sucesso"));
         Assert.Null(span.Parent);
+    }
+
+    [Fact]
+    public async Task T131_o_comando_usa_SqliteBusyTimeoutMs_da_configuracao_e_recusa_valor_fora_da_faixa()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var caminho = Path.Combine(_temporario, "configurada.db");
+        var tempos = new ColecaoSegura<int>();
+        using var assinatura = DiagnosticListener.AllListeners.Subscribe(new ObservadorComandos(caminho, tempos));
+        using var saida = new StringWriter();
+        using var erro = new StringWriter();
+
+        Assert.Equal(0, await GeradorBaseRecuperacao.ExecutarAsync(["--saida", caminho], saida, erro, ct, Configuracao("7000")));
+        var recusada = Path.Combine(_temporario, "recusada.db");
+        Assert.Equal(1, await GeradorBaseRecuperacao.ExecutarAsync(["--saida", recusada], saida, erro, ct, Configuracao("50")));
+
+        Assert.NotEmpty(tempos.Copia());
+        Assert.All(tempos.Copia(), t => Assert.Equal(7, t));
+        Assert.Contains("Armazenamento:SqliteBusyTimeoutMs", erro.ToString(), StringComparison.Ordinal);
+        Assert.False(File.Exists(recusada));
+        Assert.Equal([Path.GetFileName(caminho)], Directory.GetFiles(_temporario).Select(Path.GetFileName));
+
+        static IConfiguration Configuracao(string busyTimeoutMs) => new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Armazenamento:SqliteBusyTimeoutMs"] = busyTimeoutMs })
+            .Build();
+    }
+
+    [Fact]
+    public async Task T131_falha_que_exige_correcao_termina_o_span_como_definitiva()
+    {
+        var spans = new ColecaoSegura<Activity>();
+        using var ouvinte = new ActivityListener
+        {
+            ShouldListenTo = f => f.Name == "APICondominio",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(ouvinte);
+        using var saida = new StringWriter();
+        using var erro = new StringWriter();
+
+        // O caminho é uma pasta: o SQLite não abre o arquivo (SQLITE_CANTOPEN), e tentar de novo não resolve.
+        var codigo = await GeradorBaseRecuperacao.ExecutarAsync(
+            ["--saida", _temporario], saida, erro, TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, codigo);
+        Assert.True(Directory.Exists(_temporario));
+        var span = Assert.Single(
+            spans.Copia(), s => s.DisplayName == "identidade.gerar_recuperacao" && s.GetTagItem("resultado") is not "sucesso");
+        Assert.Equal("definitiva", span.GetTagItem("resultado"));
+        Assert.Equal("SQLITE_14", span.GetTagItem("status_detalhado"));
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task T135_saida_parada_termina_no_prazo_como_transitoria_sem_tocar_no_arquivo_existente(bool existente)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var caminho = Path.Combine(_temporario, "restrita", "parada.db");
+        if (existente)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(caminho)!);
+            await File.WriteAllTextAsync(caminho, "nao mexer", ct);
+        }
+
+        var spans = new ColecaoSegura<Activity>();
+        using var ouvinte = new ActivityListener
+        {
+            ShouldListenTo = f => f.Name == "APICondominio",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Add,
+        };
+        ActivitySource.AddActivityListener(ouvinte);
+        using var saida = new StringWriter();
+        using var erro = new StringWriter();
+        using var ponto = new PontoFalhaControlado();
+        ponto.Travar(PontoFalhaApi.SaidaRecuperacao);
+        var configuracao = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Armazenamento:TimeoutMigracaoSegundos"] = "1" }).Build();
+        var cronometro = Stopwatch.StartNew();
+
+        // Fora do fluxo do teste: antes da correção, o comando prende quem o chama.
+        var codigo = await Task.Run(() => GeradorBaseRecuperacao.ExecutarAsync(["--saida", caminho], saida, erro, ct, configuracao, ponto), ct);
+
+        Assert.InRange(cronometro.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(5));
+        Assert.Equal(1, codigo);
+        Assert.Contains("Armazenamento:TimeoutMigracaoSegundos", erro.ToString(), StringComparison.Ordinal);
+        var span = Assert.Single(spans.Copia(), s => s.DisplayName == "identidade.gerar_recuperacao"
+            && s.GetTagItem("status_detalhado") is nameof(TimeoutException));
+        Assert.Equal("transitoria", span.GetTagItem("resultado"));
+
+        // Compartilhamento de volta: o trabalho abandonado não cria, altera nem apaga nada.
+        ponto.Destravar();
+        await Task.Delay(1000, ct);
+        Assert.Equal(existente, File.Exists(caminho));
+        if (existente)
+        {
+            Assert.Equal("nao mexer", await File.ReadAllTextAsync(caminho, ct));
+        }
+    }
+
+    /// <summary>Recolhe o tempo de comando das instruções do EF Core sobre uma base específica.</summary>
+    private sealed class ObservadorComandos(string caminho, ColecaoSegura<int> tempos)
+        : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>
+    {
+        public void OnNext(DiagnosticListener value)
+        {
+            if (value.Name == DbLoggerCategory.Name)
+            {
+                value.Subscribe(this);
+            }
+        }
+
+        public void OnNext(KeyValuePair<string, object?> value)
+        {
+            if (value.Value is CommandExecutedEventData dados && dados.Command.Connection?.DataSource == caminho)
+            {
+                tempos.Add(dados.Command.CommandTimeout);
+            }
+        }
+
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
     }
 
     [Fact]

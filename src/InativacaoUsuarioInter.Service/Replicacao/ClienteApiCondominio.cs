@@ -29,8 +29,12 @@ public enum TipoResultadoEnvio
     ConteudoInvalido,
 }
 
-/// <summary>Resultado de um envio: código HTTP (nulo se nada foi enviado), espera pedida e correlação devolvida pela API.</summary>
-public readonly record struct ResultadoEnvio(TipoResultadoEnvio Tipo, int? CodigoHttp, TimeSpan? RetryAfter, string? Correlacao);
+/// <summary>
+/// Resultado de um envio: código HTTP (nulo se nada foi enviado), espera pedida, correlação e <c>codigo</c> devolvidos pela
+/// API (o <c>codigo</c> diz em que etapa a requisição foi recusada; T103).
+/// </summary>
+public readonly record struct ResultadoEnvio(
+    TipoResultadoEnvio Tipo, int? CodigoHttp, TimeSpan? RetryAfter, string? Correlacao, string? Codigo = null);
 
 /// <summary>Cliente da APICondominio (specs/003-api-condominio/contracts/entrega-inter.md).</summary>
 public interface IClienteApiCondominio
@@ -69,8 +73,11 @@ public sealed class ApiCondominioTransitoriaException : Exception
 
     public string? Correlacao { get; }
 
-    /// <summary>Valor de <c>entrega.ultima_falha</c>: <c>Http&lt;código&gt;</c> (ex.: <c>Http503</c>).</summary>
-    public string UltimaFalha => FormattableString.Invariant($"Http{StatusCode}");
+    /// <summary>
+    /// Valor de <c>entrega.ultima_falha</c>: <c>Http&lt;código&gt;</c> (ex.: <c>Http503</c>); 408 é timeout e registra
+    /// <c>Timeout</c> (FR-023, T091).
+    /// </summary>
+    public string UltimaFalha => StatusCode == 408 ? "Timeout" : FormattableString.Invariant($"Http{StatusCode}");
 }
 
 /// <summary>
@@ -86,6 +93,10 @@ internal sealed class ClienteApiCondominio(
     public const string NomeCliente = "api-condominio";
 
     private static readonly UTF8Encoding Utf8Estrito = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    // Códigos que a API só devolve depois de conferir o token (contracts/api-arquivos.md, ordem de validação).
+    private static readonly HashSet<string> CodigosAposToken =
+        new(["CAMPO_AUSENTE", "DADOS_VAZIOS", "NOME_INVALIDO", "EXTENSAO_NAO_ACEITA", "LIMITE_EXCEDIDO"], StringComparer.Ordinal);
 
     // Resolvido no primeiro uso: a instância Condomínio também constrói o cliente, mas não tem nem usa APICondominio:BaseUrl.
     private readonly Lazy<EnderecoApiCondominio> _endereco = new(() => EnderecoApiCondominio.TentarCriar(
@@ -110,19 +121,38 @@ internal sealed class ClienteApiCondominio(
         using var cliente = fabrica.CreateClient(NomeCliente);
         using var resposta = await cliente.PostAsync(_endereco.Value.Envio, formulario, cancelamento);
         var codigo = (int)resposta.StatusCode;
-        var correlacao = await LerCorrelacaoAsync(resposta, cancelamento);
+        var (correlacao, codigoApi) = await LerCorpoAsync(resposta, cancelamento);
         return resposta.StatusCode switch
         {
-            HttpStatusCode.Created or HttpStatusCode.OK => new ResultadoEnvio(TipoResultadoEnvio.Entregue, codigo, null, correlacao),
-            HttpStatusCode.Conflict => new ResultadoEnvio(TipoResultadoEnvio.DestinoOcupado, codigo, null, correlacao),
-            HttpStatusCode.TooManyRequests => new ResultadoEnvio(TipoResultadoEnvio.Adiada, codigo, Espera(resposta.Headers.RetryAfter), correlacao),
+            HttpStatusCode.Created or HttpStatusCode.OK => new ResultadoEnvio(TipoResultadoEnvio.Entregue, codigo, null, correlacao, codigoApi),
+            HttpStatusCode.Conflict => new ResultadoEnvio(TipoResultadoEnvio.DestinoOcupado, codigo, null, correlacao, codigoApi),
+            HttpStatusCode.TooManyRequests => new ResultadoEnvio(
+                TipoResultadoEnvio.Adiada, codigo, Espera(resposta.Headers.RetryAfter), correlacao, codigoApi),
+            // 5xx e 408 (timeout do lado do servidor ou de um proxy): transitórios, com retry e circuito (FR-023, T091).
+            HttpStatusCode.RequestTimeout => throw new ApiCondominioTransitoriaException(codigo, correlacao),
             _ when codigo >= 500 => throw new ApiCondominioTransitoriaException(codigo, correlacao),
 
-            // 400/401/413 e qualquer outra resposta não prevista (3xx sem redirecionamento automático, 404 por endereço errado):
-            // definitiva; o reenvio é agendado (US3) em vez de insistir a cada tentativa.
-            _ => new ResultadoEnvio(TipoResultadoEnvio.Recusada, codigo, null, correlacao),
+            // 400/401/413 e qualquer outra resposta não prevista (3xx sem redirecionamento automático, 403, 404 por endereço
+            // errado, 405...): recusa definitiva por arquivo, Recusada<código>; o reenvio é agendado (US3) em vez de insistir.
+            // Só o 401 suspende a fila inteira (contracts/entrega-inter.md).
+            _ => new ResultadoEnvio(TipoResultadoEnvio.Recusada, codigo, null, correlacao, codigoApi),
         };
     }
+
+    /// <summary>
+    /// Indica se a resposta prova que a API aceitou o token (T103): 201/200, 409 e 400/413 com código posterior à checagem
+    /// do token. 429, 400 <c>FORMULARIO_INVALIDO</c>/<c>HTTPS_OBRIGATORIO</c>, 3xx, 403, 404, 405 e respostas sem
+    /// <c>codigo</c> não provam nada. O 413 da leitura do formulário traz o mesmo <c>LIMITE_EXCEDIDO</c> da etapa de
+    /// campos e não pode ser distinguido; se o token estiver errado, isso custa um único 401, que suspende a fila de novo.
+    /// </summary>
+    internal static bool TokenAceito(ResultadoEnvio resultado) => resultado.Tipo switch
+    {
+        TipoResultadoEnvio.Entregue or TipoResultadoEnvio.DestinoOcupado => true,
+        TipoResultadoEnvio.Recusada => resultado.CodigoHttp is 400 or 413
+            && resultado.Codigo is { } codigo
+            && CodigosAposToken.Contains(codigo),
+        _ => false,
+    };
 
     public async Task<bool> SondarAsync(CancellationToken cancelamento)
     {
@@ -189,12 +219,12 @@ internal sealed class ClienteApiCondominio(
         return TimeSpan.FromMinutes(opcoes.Value.EsperaPadrao429Minutos);
     }
 
-    /// <summary>Lê <c>correlacao</c> do corpo JSON, se houver; corpo inválido não é erro.</summary>
-    private static async Task<string?> LerCorrelacaoAsync(HttpResponseMessage resposta, CancellationToken cancelamento)
+    /// <summary>Lê <c>correlacao</c> e <c>codigo</c> do corpo JSON, se houver; corpo inválido não é erro.</summary>
+    private static async Task<(string? Correlacao, string? Codigo)> LerCorpoAsync(HttpResponseMessage resposta, CancellationToken cancelamento)
     {
         if (resposta.Content.Headers.ContentType?.MediaType is not "application/json")
         {
-            return null;
+            return (null, null);
         }
 
         try
@@ -202,16 +232,17 @@ internal sealed class ClienteApiCondominio(
             await using var corpo = await resposta.Content.ReadAsStreamAsync(cancelamento);
             using var json = await JsonDocument.ParseAsync(corpo, cancellationToken: cancelamento);
             return json.RootElement.ValueKind == JsonValueKind.Object
-                && json.RootElement.TryGetProperty("correlacao", out var valor)
-                && valor.ValueKind == JsonValueKind.String
-                ? valor.GetString()
-                : null;
+                ? (Texto(json.RootElement, "correlacao"), Texto(json.RootElement, "codigo"))
+                : (null, null);
         }
         catch (JsonException)
         {
-            return null;
+            return (null, null);
         }
     }
+
+    private static string? Texto(JsonElement objeto, string propriedade) =>
+        objeto.TryGetProperty(propriedade, out var valor) && valor.ValueKind == JsonValueKind.String ? valor.GetString() : null;
 
     /// <summary>Texto de diagnóstico do código HTTP (sem conteúdo nem token).</summary>
     internal static string Descrever(int? codigo) =>

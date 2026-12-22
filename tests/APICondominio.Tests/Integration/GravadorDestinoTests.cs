@@ -89,7 +89,7 @@ public sealed class GravadorDestinoTests : IDisposable
     }
 
     [Fact]
-    public async Task Final_que_eh_link_simbolico_eh_CONFLITO_sem_ler_o_alvo()
+    public async Task T086_Final_que_eh_link_simbolico_eh_NOME_INVALIDO_sem_ler_o_alvo()
     {
         var ct = TestContext.Current.CancellationToken;
         var alvo = Path.Combine(Path.GetTempPath(), "apicondominio-testes", "alvo-" + Guid.NewGuid().ToString("N") + ".txt");
@@ -108,7 +108,8 @@ public sealed class GravadorDestinoTests : IDisposable
             // Mesmo conteúdo do alvo: se o link fosse lido, o resultado seria IDENTICO.
             var resultado = await Criar().GravarTextoAsync("a.txt", "conteudo", ct);
 
-            Assert.Equal(ResultadoRecebimento.Conflito, resultado.Resultado);
+            Assert.Equal(ResultadoRecebimento.Invalido, resultado.Resultado);
+            Assert.Equal(CodigosRecebimento.NomeInvalido, resultado.Codigo);
             Assert.Equal("conteudo", await File.ReadAllTextAsync(alvo, ct));
         }
         finally

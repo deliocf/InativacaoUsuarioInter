@@ -12,6 +12,9 @@ internal static class Instrumentacao
 {
     public const string Nome = "APICondominio";
 
+    /// <summary>Valor do atributo de domínio <c>instancia</c> (Princípio IV): a APICondominio tem uma única instância.</summary>
+    public const string Instancia = "apicondominio";
+
     public static readonly ActivitySource Fonte = new(Nome);
 
     public static readonly Meter Medidor = new(Nome);
@@ -51,11 +54,27 @@ internal static class Instrumentacao
     public static Activity? IniciarRaiz(string nome, ActivityKind tipo = ActivityKind.Internal)
     {
         Activity.Current = null;
-        return Fonte.StartActivity(nome, tipo, parentContext: default);
+        return ComInstancia(Fonte.StartActivity(nome, tipo, parentContext: default));
     }
 
     /// <summary>Abre um span filho do contexto corrente.</summary>
-    public static Activity? Iniciar(string nome, ActivityKind tipo = ActivityKind.Internal) => Fonte.StartActivity(nome, tipo);
+    public static Activity? Iniciar(string nome, ActivityKind tipo = ActivityKind.Internal) => ComInstancia(Fonte.StartActivity(nome, tipo));
+
+    /// <summary>
+    /// Registra o desfecho de uma operação (Princípio IV): classe em <c>resultado</c>, detalhe em <c>status_detalhado</c> e
+    /// status de erro quando não é sucesso. O detalhe nunca traz mensagem de exceção (pode conter caminho).
+    /// </summary>
+    public static void Concluir(Activity? atividade, string resultado, string status)
+    {
+        atividade?.SetTag(Atributos.Resultado, resultado);
+        atividade?.SetTag(Atributos.StatusDetalhado, status);
+        if (resultado != "sucesso")
+        {
+            atividade?.SetStatus(ActivityStatusCode.Error, status);
+        }
+    }
+
+    private static Activity? ComInstancia(Activity? atividade) => atividade?.SetTag(Atributos.Instancia, Instancia);
 
     /// <summary>Classe exigida pela constituição em <c>resultado</c>: sucesso, transitória ou definitiva.</summary>
     public static string Classe(int statusHttp) => statusHttp switch
@@ -77,5 +96,6 @@ internal static class Instrumentacao
         public const string Dependencia = "dependencia";
         public const string ArquivosRemovidos = "arquivos_removidos";
         public const string Tentativa = "tentativa";
+        public const string Instancia = "instancia";
     }
 }

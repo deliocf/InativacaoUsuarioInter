@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Text;
 using APICondominio.Auditoria;
 using APICondominio.Configuracao;
 using APICondominio.Recebimento;
+using APICondominio.Tests.Comum;
 using APICondominio.Tests.Contract;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -117,7 +119,61 @@ public sealed class EscritorAuditoriaTests : IDisposable
         Assert.Equal(2, (await texto.ReadToEndAsync(ct)).Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Length);
     }
 
-    private EscritorAuditoria Criar() => new(
-        Options.Create(new ArmazenamentoOptions { DiretorioDados = _raiz }),
+    [Fact]
+    public async Task T129_fila_cheia_recusa_na_hora_e_o_prazo_encerra_quem_espera_sem_perder_a_linha_em_gravacao()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var ponto = new PontoFalhaControlado();
+        using var escritor = Criar(ponto, filaMaxima: 2);
+        ponto.Travar(PontoFalhaApi.GravacaoAuditoria);
+        var cronometro = Stopwatch.StartNew();
+
+        // Uma linha em gravação e duas na fila: a quarta encontra a fila cheia.
+        var aceitas = Enumerable.Range(0, 3).Select(i => Task.Run(() => escritor.RegistrarAsync(Linha(i), ct), ct)).ToArray();
+        await EsperarAsync(() => ponto.Travadas == 1 && escritor.Pendentes == 3, ct);
+        await Assert.ThrowsAsync<AuditoriaIndisponivelException>(() => escritor.RegistrarAsync(Linha(3), ct));
+        Assert.True(cronometro.Elapsed < TimeSpan.FromSeconds(0.9), "a recusa por fila cheia não espera o prazo");
+
+        foreach (var aceita in aceitas)
+        {
+            var falha = await Assert.ThrowsAsync<AuditoriaIndisponivelException>(() => aceita);
+            Assert.DoesNotContain(_raiz, falha.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        Assert.InRange(cronometro.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(8));
+        Assert.Equal(1, ponto.Travadas);
+
+        // Disco de volta: a gravação abandonada termina inteira e a seguinte vem depois dela, sem mistura nem corte.
+        ponto.Destravar();
+        await escritor.RegistrarAsync(Linha(4), ct);
+        var linhas = await File.ReadAllLinesAsync(escritor.Caminho, ct);
+        Assert.Equal(2, linhas.Length);
+        Assert.All(linhas, l => Assert.Matches(ContratoAuditoria.Linha, l));
+        Assert.Contains("arquivo=arquivo_4.txt", linhas[1], StringComparison.Ordinal);
+        Assert.Equal(0, escritor.Pendentes);
+    }
+
+    private static LinhaAuditoria Linha(int i) =>
+        LinhaAuditoria.Integracao("10.0.0.1", $"arquivo_{i}.txt", null, ResultadoRecebimento.Invalido);
+
+    private static async Task EsperarAsync(Func<bool> condicao, CancellationToken ct)
+    {
+        var limite = DateTime.UtcNow.AddSeconds(5);
+        while (!condicao() && DateTime.UtcNow < limite)
+        {
+            await Task.Delay(5, ct);
+        }
+
+        Assert.True(condicao());
+    }
+
+    private EscritorAuditoria Criar(IPontoFalhaApi? ponto = null, int filaMaxima = 1024) => new(
+        Options.Create(new ArmazenamentoOptions
+        {
+            DiretorioDados = _raiz,
+            FilaMaximaAuditoria = filaMaxima,
+            TimeoutAuditoriaSegundos = ponto is null ? 30 : 1,
+        }),
+        ponto ?? new PontoFalhaApiNulo(),
         new FakeTimeProvider(DateTimeOffset.UtcNow));
 }

@@ -93,6 +93,59 @@ public sealed class ApiArquivosContratoTests
         Assert.Equal(Conteudo, await File.ReadAllTextAsync(Path.Combine(api.InputFolder, "url.txt"), ct));
     }
 
+    [Theory]
+    [InlineData("NomeArquivo", "b.txt")]
+    [InlineData("Dados", "outro conteudo")]
+    [InlineData("TokenAcesso", null)]
+    public async Task T085_campo_repetido_responde_400_FORMULARIO_INVALIDO_sem_gravar(string campo, string? segundoValor)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var api = await FabricaApi.IniciarAsync(cancelamento: ct);
+        using var cliente = api.CriarCliente();
+        using var conteudo = FabricaApi.Formulario("a.txt", Conteudo, api.Token);
+        conteudo.Add(new StringContent(segundoValor ?? api.Token, Encoding.UTF8), campo);
+
+        using var resposta = await cliente.PostAsync("/api/arquivos", conteudo, ct);
+
+        await AssertRespostaAsync(resposta, HttpStatusCode.BadRequest, "INVALIDO", "FORMULARIO_INVALIDO", ct);
+        Assert.Empty(api.ArquivosEntrada());
+        Assert.EndsWith("resultado=INVALIDO", Assert.Single(api.LerAuditoria()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task T087_formulario_pequeno_com_campos_demais_responde_400_e_nao_413()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var api = await FabricaApi.IniciarAsync(cancelamento: ct);
+        using var cliente = api.CriarCliente();
+        using var conteudo = FabricaApi.Formulario("a.txt", Conteudo, api.Token);
+        for (var i = 0; i < 1100; i++)
+        {
+            conteudo.Add(new StringContent("x"), FormattableString.Invariant($"extra{i}"));
+        }
+
+        using var resposta = await cliente.PostAsync("/api/arquivos", conteudo, ct);
+
+        await AssertRespostaAsync(resposta, HttpStatusCode.BadRequest, "INVALIDO", "FORMULARIO_INVALIDO", ct);
+        Assert.Empty(api.ArquivosEntrada());
+    }
+
+    [Fact]
+    public async Task T088_excecao_inesperada_no_recebimento_responde_500_e_deixa_linha_FALHA_na_auditoria()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var ponto = new PontoFalhaControlado();
+        await using var api = await FabricaApi.IniciarAsync(o => o.Servicos = s => s.AddSingleton<IPontoFalhaApi>(ponto), cancelamento: ct);
+        ponto.SimularQueda();
+
+        using var resposta = await api.EnviarAsync("movimento_001.txt", Conteudo, api.Token, cancelamento: ct);
+
+        await AssertRespostaAsync(resposta, HttpStatusCode.InternalServerError, "FALHA", "ERRO_INTERNO", ct);
+        var linha = Assert.Single(api.LerAuditoria());
+        Assert.Contains("| arquivo=movimento_001.txt |", linha, StringComparison.Ordinal);
+        Assert.EndsWith("resultado=FALHA", linha, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Outro_content_type_responde_400_FORMULARIO_INVALIDO()
     {

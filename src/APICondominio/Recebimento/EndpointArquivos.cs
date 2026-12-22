@@ -40,7 +40,34 @@ internal static partial class EndpointArquivos
         using var atividade = Instrumentacao.IniciarRaiz("recebimento.integracao", ActivityKind.Server);
         atividade?.SetTag(Instrumentacao.Atributos.Canal, "integracao");
         var processo = new Processo(contexto, atividade, auditoria, logs.CreateLogger(typeof(EndpointArquivos).FullName!), inicio);
+        try
+        {
+            await ProcessarEtapasAsync(processo, contexto, verificador, limitador, concorrencia, gravador, recebimento);
+        }
+        catch (Exception)
+        {
+            // Requisição abortada pelo cliente ou falha inesperada: a tentativa também fica na auditoria (FR-031, T088).
+            // A resposta não muda: o tratador de exceções da API responde 500 ERRO_INTERNO.
+            if (!processo.Auditado)
+            {
+                await processo.AuditarFalhaAsync();
+            }
 
+            // Princípio IV (T106): o span raiz e as métricas também registram a tentativa que terminou em exceção.
+            processo.RegistrarFalhaTelemetria();
+            throw;
+        }
+    }
+
+    private static async Task ProcessarEtapasAsync(
+        Processo processo,
+        HttpContext contexto,
+        VerificadorToken verificador,
+        LimitadorTentativasToken limitador,
+        LimitadorConcorrencia concorrencia,
+        IGravadorDestino gravador,
+        IOptions<RecebimentoOptions> recebimento)
+    {
         // 1. HTTPS: requisição por HTTP simples é recusada sem ler o formulário.
         if (!contexto.Request.IsHttps)
         {
@@ -51,20 +78,19 @@ internal static partial class EndpointArquivos
         // 2. Origem bloqueada, antes de ler o corpo (FR-002a).
         if (limitador.EstaBloqueada(processo.Ip, out var restante))
         {
-            await processo.RecusarAsync(
-                ResultadoRecebimento.Bloqueado, CodigosRecebimento.OrigemBloqueada, retryAfter: Math.Max(1, (int)Math.Ceiling(restante.TotalSeconds)));
+            await processo.RecusarBloqueioAsync(restante);
             return;
         }
 
-        // 3. Capacidade (R-15).
+        // 3. Capacidade, com espera limitada na fila (R-15, T123).
         using var permissao = await concorrencia.AdquirirAsync(contexto.RequestAborted);
-        if (!permissao.IsAcquired)
+        if (permissao is null)
         {
-            await processo.RecusarAsync(ResultadoRecebimento.Indisponivel, CodigosRecebimento.Sobrecarga, retryAfter: concorrencia.RetryAfterSegundos);
+            await processo.RecusarSobrecargaAsync(concorrencia);
             return;
         }
 
-        // 4. Leitura do formulário com limite (R-05).
+        // 4. Leitura do formulário com limite de tamanho (R-05) e de tempo: a vaga já está ocupada (T123).
         IFormCollection formulario;
         try
         {
@@ -74,20 +100,27 @@ internal static partial class EndpointArquivos
                 return;
             }
 
+            CorpoComPrazo.Aplicar(contexto);
             formulario = await contexto.Request.ReadFormAsync(contexto.RequestAborted);
         }
-        catch (BadHttpRequestException excecao) when (excecao.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        catch (Exception excecao) when (LimitesFormulario.EsgotouPrazo(excecao))
+        {
+            await processo.RecusarSobrecargaAsync(concorrencia);
+            return;
+        }
+        catch (Exception excecao) when (LimitesFormulario.ExcedeuTamanho(excecao))
         {
             await processo.RecusarAsync(ResultadoRecebimento.GrandeDemais, CodigosRecebimento.LimiteExcedido);
             return;
         }
-        catch (InvalidDataException excecao) when (excecao.Message.Contains("limit", StringComparison.OrdinalIgnoreCase))
+        catch (Exception excecao) when (LimitesFormulario.FalhaDeLeitura(excecao, contexto.RequestAborted))
         {
-            await processo.RecusarAsync(ResultadoRecebimento.GrandeDemais, CodigosRecebimento.LimiteExcedido);
+            await processo.RecusarAsync(ResultadoRecebimento.Invalido, CodigosRecebimento.FormularioInvalido);
             return;
         }
-        catch (Exception excecao) when (excecao is InvalidDataException or BadHttpRequestException
-            || (excecao is IOException && !contexto.RequestAborted.IsCancellationRequested))
+
+        // Cada campo aparece uma única vez: valores repetidos nunca são unidos (FR-005, T085).
+        if (Repetido(formulario, "NomeArquivo") || Repetido(formulario, "Dados") || Repetido(formulario, "TokenAcesso"))
         {
             await processo.RecusarAsync(ResultadoRecebimento.Invalido, CodigosRecebimento.FormularioInvalido);
             return;
@@ -97,11 +130,24 @@ internal static partial class EndpointArquivos
         var nomeEnviado = Unico(formulario, "NomeArquivo");
         processo.ArquivoEnviado = nomeEnviado;
 
-        // 5. Token (conferido antes dos demais campos; a falha conta para a origem).
-        if (!verificador.Valido(Unico(formulario, "TokenAcesso")))
+        // 5. Token (conferido antes dos demais campos; a falha conta para a origem). O bloqueio é conferido de novo aqui: ele
+        // pode ter começado enquanto o corpo desta requisição era lido (FR-002a, T119).
+        var tentativa = limitador.Tentar(processo.Ip, () => verificador.Valido(Unico(formulario, "TokenAcesso")), out restante);
+        if (tentativa == TentativaToken.OrigemBloqueada)
         {
-            limitador.RegistrarFalha(processo.Ip);
+            await processo.RecusarBloqueioAsync(restante);
+            return;
+        }
+
+        if (tentativa != TentativaToken.Aceita)
+        {
             await processo.RecusarAsync(ResultadoRecebimento.NaoAutorizado, CodigosRecebimento.TokenInvalido);
+            if (tentativa == TentativaToken.RecusadaComBloqueio)
+            {
+                // Início do bloqueio na auditoria, com o IP em claro (FR-002a, R-08, T089).
+                await processo.AuditarBloqueioAsync();
+            }
+
             return;
         }
 
@@ -150,9 +196,13 @@ internal static partial class EndpointArquivos
             arquivoResposta: gravacao.Resultado == ResultadoRecebimento.Conflito ? gravacao.NomeFinal : null);
     }
 
-    /// <summary>Valor único de um campo; ausente → nulo; repetido → todos os valores unidos (inválido para nome/token).</summary>
+    /// <summary>Valor do campo; ausente → nulo. Campos repetidos são recusados antes (<see cref="Repetido"/>).</summary>
     private static string? Unico(IFormCollection formulario, string campo) =>
         formulario.TryGetValue(campo, out var valores) ? valores.ToString() : null;
+
+    private static bool Repetido(IFormCollection formulario, string campo) =>
+        formulario.TryGetValue(campo, out var valores) && valores.Count > 1;
+
 
     /// <summary>IP da conexão (depois de <c>ForwardedHeaders</c>), sem o mapeamento IPv4-em-IPv6.</summary>
     private static string ObterIp(HttpContext contexto)
@@ -180,14 +230,30 @@ internal static partial class EndpointArquivos
     {
         public string Ip { get; } = ObterIp(contexto);
 
-        public string Correlacao { get; } = atividade?.TraceId.ToHexString() ?? Guid.NewGuid().ToString("N");
+        public string Correlacao { get; } = CorrelacaoRequisicao.Definir(contexto, atividade);
 
         public string? ArquivoEnviado { get; set; }
 
         public string? Sha256 { get; set; }
 
+        /// <summary>Indica se a linha de auditoria desta tentativa já foi gravada (ou tentada).</summary>
+        public bool Auditado { get; private set; }
+
+        /// <summary>Indica se o resultado já foi registrado no span e nas métricas.</summary>
+        public bool TelemetriaRegistrada { get; private set; }
+
+        /// <summary>Exceção inesperada: o tratador global responde 500 <c>ERRO_INTERNO</c>; registra isso uma vez.</summary>
+        public void RegistrarFalhaTelemetria()
+        {
+            if (!TelemetriaRegistrada)
+            {
+                RegistrarTelemetria(ResultadoRecebimento.Falha, CodigosRecebimento.ErroInterno);
+            }
+        }
+
         public async Task AceitarAsync(ResultadoRecebimento resultado, string nomeFinal)
         {
+            Auditado = true;
             try
             {
                 await auditoria.RegistrarAsync(LinhaAuditoria.Integracao(Ip, nomeFinal, Sha256, resultado), CancellationToken.None);
@@ -203,8 +269,17 @@ internal static partial class EndpointArquivos
             await ResponderAsync(resultado, null, nomeFinal, null);
         }
 
+        /// <summary>429 <c>ORIGEM_BLOQUEADA</c> com <c>Retry-After</c> em segundos inteiros, no mínimo 1.</summary>
+        public Task RecusarBloqueioAsync(TimeSpan restante) => RecusarAsync(
+            ResultadoRecebimento.Bloqueado, CodigosRecebimento.OrigemBloqueada, retryAfter: Math.Max(1, (int)Math.Ceiling(restante.TotalSeconds)));
+
+        /// <summary>503 <c>SOBRECARGA</c> com <c>Retry-After</c>: sem vaga, ou corpo que não chegou no prazo.</summary>
+        public Task RecusarSobrecargaAsync(LimitadorConcorrencia concorrencia) => RecusarAsync(
+            ResultadoRecebimento.Indisponivel, CodigosRecebimento.Sobrecarga, retryAfter: concorrencia.RetryAfterSegundos);
+
         public async Task RecusarAsync(ResultadoRecebimento resultado, string? codigo, int? retryAfter = null, string? arquivoResposta = null)
         {
+            Auditado = true;
             try
             {
                 await auditoria.RegistrarAsync(LinhaAuditoria.Integracao(Ip, ArquivoEnviado, Sha256, resultado), CancellationToken.None);
@@ -217,8 +292,45 @@ internal static partial class EndpointArquivos
             await ResponderAsync(resultado, codigo, arquivoResposta, retryAfter);
         }
 
+        /// <summary>Melhor esforço: tentativa interrompida por aborto ou falha inesperada (<c>resultado=FALHA</c>).</summary>
+        public Task AuditarFalhaAsync()
+        {
+            Auditado = true;
+            return AuditarMelhorEsforcoAsync(LinhaAuditoria.Integracao(Ip, ArquivoEnviado, Sha256, ResultadoRecebimento.Falha));
+        }
+
+        /// <summary>Melhor esforço: início do bloqueio da origem (<c>arquivo=-</c>, <c>resultado=BLOQUEADO</c>).</summary>
+        public Task AuditarBloqueioAsync() =>
+            AuditarMelhorEsforcoAsync(LinhaAuditoria.Integracao(Ip, null, null, ResultadoRecebimento.Bloqueado));
+
+        private async Task AuditarMelhorEsforcoAsync(LinhaAuditoria linha)
+        {
+            try
+            {
+                await auditoria.RegistrarAsync(linha, CancellationToken.None);
+            }
+            catch (Exception excecao) when (excecao is IOException or UnauthorizedAccessException)
+            {
+                LogAuditoriaRecusa(logger, excecao.GetType().Name);
+            }
+        }
+
         private async Task ResponderAsync(ResultadoRecebimento resultado, string? codigo, string? arquivo, int? retryAfter)
         {
+            RegistrarTelemetria(resultado, codigo);
+            contexto.Response.StatusCode = resultado.StatusHttp();
+            if (retryAfter is { } segundos)
+            {
+                contexto.Response.Headers.RetryAfter = segundos.ToString(CultureInfo.InvariantCulture);
+            }
+
+            await contexto.Response.WriteAsJsonAsync(
+                RespostaRecebimento.Criar(resultado, codigo, arquivo, Correlacao), RespostaRecebimento.Json, TipoConteudo);
+        }
+
+        private void RegistrarTelemetria(ResultadoRecebimento resultado, string? codigo)
+        {
+            TelemetriaRegistrada = true;
             var status = resultado.StatusHttp();
             var arquivoTelemetria = EscritorAuditoria.Sanitizar(ArquivoEnviado);
             atividade?.SetTag(Instrumentacao.Atributos.Arquivo, arquivoTelemetria);
@@ -238,15 +350,6 @@ internal static partial class EndpointArquivos
             Instrumentacao.Recebimentos.Add(1, tags);
             Instrumentacao.DuracaoRecebimento.Record(Stopwatch.GetElapsedTime(inicio).TotalMilliseconds, tags);
             LogRecebimento(logger, arquivoTelemetria, resultado.Texto(), codigo, status);
-
-            contexto.Response.StatusCode = status;
-            if (retryAfter is { } segundos)
-            {
-                contexto.Response.Headers.RetryAfter = segundos.ToString(CultureInfo.InvariantCulture);
-            }
-
-            await contexto.Response.WriteAsJsonAsync(
-                RespostaRecebimento.Criar(resultado, codigo, arquivo, Correlacao), RespostaRecebimento.Json, TipoConteudo);
         }
     }
 }

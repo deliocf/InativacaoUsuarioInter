@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
+using APICondominio.Recebimento;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -14,16 +15,35 @@ namespace APICondominio.Identidade;
 /// </summary>
 public sealed class ContextoIdentidade(DbContextOptions<ContextoIdentidade> opcoes) : IdentityDbContext<Usuario>(opcoes)
 {
-    /// <summary>Cadeia de conexão da base: sem pool, para que parar o host libere o arquivo (restauração, R-13).</summary>
-    public static string CadeiaConexao(string caminhoBase) => new SqliteConnectionStringBuilder
+    /// <summary>
+    /// Cadeia de conexão da base: sem pool, para que parar o host libere o arquivo (restauração, R-13), e com o tempo de
+    /// comando explícito. É ele que limita a espera por uma base bloqueada: o provedor repete o comando por conta própria até
+    /// esse tempo, que por padrão é 30 s (T128).
+    /// </summary>
+    public static string CadeiaConexao(string caminhoBase, int busyTimeoutMs) => new SqliteConnectionStringBuilder
     {
         DataSource = caminhoBase,
         Pooling = false,
+
+        DefaultTimeout = PrazoSegundos(busyTimeoutMs),
     }.ToString();
 
-    /// <summary>Opções do contexto sobre <paramref name="caminhoBase"/>, com os PRAGMAs aplicados a cada abertura.</summary>
-    public static void Configurar(DbContextOptionsBuilder opcoes, string caminhoBase, int busyTimeoutMs) =>
-        opcoes.UseSqlite(CadeiaConexao(caminhoBase)).AddInterceptors(new PragmasSqlite(busyTimeoutMs));
+    /// <summary>
+    /// Prazo de um acesso à base. O provedor só aceita segundos inteiros, e 0 significa sem limite: arredonda para cima.
+    /// </summary>
+    public static int PrazoSegundos(int busyTimeoutMs) => (busyTimeoutMs + 999) / 1000;
+
+    /// <summary>Opções do contexto sobre <paramref name="caminhoBase"/>, com o <c>busy_timeout</c> aplicado a cada abertura.</summary>
+    public static void Configurar(DbContextOptionsBuilder opcoes, string caminhoBase, int busyTimeoutMs, IPontoFalhaApi? pontoFalha = null) =>
+        opcoes.UseSqlite(CadeiaConexao(caminhoBase, busyTimeoutMs)).AddInterceptors(new PragmasSqlite(busyTimeoutMs, pontoFalha));
+
+    /// <summary>
+    /// <c>PRAGMA journal_mode=DELETE</c> (sem <c>-wal</c>/<c>-shm</c> persistentes: restaurar é trocar um arquivo). O modo
+    /// fica gravado na base, e o EF Core a cria em WAL; por isso basta aplicá-lo depois das migrações. A cada conexão, ele
+    /// acrescentaria uma segunda espera quando a base está bloqueada (T128).
+    /// </summary>
+    public Task UsarJournalDeleteAsync(CancellationToken cancelamento) =>
+        Database.ExecuteSqlRawAsync("PRAGMA journal_mode=DELETE;", cancelamento);
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -37,13 +57,27 @@ public sealed class ContextoIdentidade(DbContextOptions<ContextoIdentidade> opco
 }
 
 /// <summary>
-/// Executa <c>PRAGMA journal_mode=DELETE</c> (sem <c>-wal</c>/<c>-shm</c> persistentes: restaurar é trocar um arquivo) e
-/// <c>PRAGMA busy_timeout</c> a cada conexão aberta (data-model §1.2).
+/// Executa <c>PRAGMA busy_timeout</c> a cada conexão aberta (data-model §1.2), sem precisar de acesso à base. O valor é um
+/// décimo do configurado: o SQLite espera em passos curtos dentro de cada tentativa, e o tempo de comando encerra a soma
+/// delas. Com o valor inteiro, uma única tentativa passaria do prazo (no Windows ela dura cerca de 1,5 vez o pedido).
 /// </summary>
-internal sealed class PragmasSqlite(int busyTimeoutMs) : DbConnectionInterceptor
+internal sealed class PragmasSqlite(int busyTimeoutMs, IPontoFalhaApi? pontoFalha) : DbConnectionInterceptor
 {
     private string Comando => string.Create(
-        CultureInfo.InvariantCulture, $"PRAGMA journal_mode=DELETE; PRAGMA busy_timeout={busyTimeoutMs};");
+        CultureInfo.InvariantCulture, $"PRAGMA busy_timeout={busyTimeoutMs / 10};");
+
+    public override InterceptionResult ConnectionOpening(DbConnection connection, ConnectionEventData eventData, InterceptionResult result)
+    {
+        pontoFalha?.Atingido(PontoFalhaApi.AberturaBase);
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+        DbConnection connection, ConnectionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        pontoFalha?.Atingido(PontoFalhaApi.AberturaBase);
+        return ValueTask.FromResult(result);
+    }
 
     public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
     {

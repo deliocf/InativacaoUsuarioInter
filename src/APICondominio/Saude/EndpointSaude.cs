@@ -1,59 +1,32 @@
-using APICondominio.Configuracao;
-using APICondominio.Recebimento;
-using Microsoft.Extensions.Options;
-
 namespace APICondominio.Saude;
 
-/// <summary>Verificações de saúde compartilhadas por <c>GET /saude</c> e pela página <c>/saude/detalhe</c>.</summary>
+/// <summary>
+/// Verificações de saúde. <c>GET /saude</c> (anônimo, na internet) só usa as verificações sem gravação e sem consulta
+/// (<see cref="DisponivelSemGravacaoAsync"/>); a sonda de escrita e a consulta à base ficam em <c>/saude/detalhe</c>,
+/// autenticada (research R-12, T084).
+/// </summary>
 internal sealed class VerificadorSaude(
-    IOptions<InputFolderOptions> entrada,
-    IOptions<ArmazenamentoOptions> armazenamento,
-    IEnumerable<IVerificacaoSaudeAdicional> adicionais)
+    VerificadorDestino destino, VerificadorDados dados, IEnumerable<IVerificacaoSaudeAdicional> adicionais)
 {
-    /// <summary>Destino gravável: cria e apaga um <c>&lt;guid&gt;.apicondominio.tmp</c> em <c>InputFolder:Path</c>.</summary>
-    public bool DestinoGravavel()
+    /// <summary>
+    /// <c>GET /saude</c>: destino e auditoria existem e as verificações extras passam, sem criar arquivo e sem consultar
+    /// a base a cada requisição anônima. Destino (T118) ou volume de dados (T133) parado = indisponível no timeout; as
+    /// verificações correm juntas, para que a resposta caiba num único prazo.
+    /// </summary>
+    public async Task<bool> DisponivelSemGravacaoAsync(CancellationToken cancelamento)
     {
-        var sonda = Path.Combine(entrada.Value.Path!, Guid.NewGuid().ToString("N") + GravadorDestino.SufixoTemporario);
-        try
-        {
-            using (new FileStream(sonda, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
-            {
-            }
-
-            return true;
-        }
-        catch (Exception excecao) when (excecao is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>Diretório da auditoria existe.</summary>
-    public bool AuditoriaDisponivel() => Directory.Exists(armazenamento.Value.DiretorioLogs);
-
-    public async Task<bool> DisponivelAsync(CancellationToken cancelamento)
-    {
-        if (!DestinoGravavel() || !AuditoriaDisponivel())
-        {
-            return false;
-        }
-
-        foreach (var verificacao in adicionais)
-        {
-            if (!await verificacao.DisponivelAsync(cancelamento))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        var resultados = await Task.WhenAll(
+            adicionais.Select(verificacao => verificacao.DisponivelSemGravacaoAsync(cancelamento))
+                .Prepend(dados.AuditoriaExisteAsync(cancelamento))
+                .Prepend(destino.ExisteAsync(cancelamento)));
+        return resultados.All(disponivel => disponivel);
     }
 }
 
-/// <summary>Verificação extra de <c>GET /saude</c> (ex.: abertura da base de usuários, US4).</summary>
+/// <summary>Verificação extra de <c>GET /saude</c>, sem gravação nem consulta (ex.: arquivo da base de usuários, US4).</summary>
 internal interface IVerificacaoSaudeAdicional
 {
-    Task<bool> DisponivelAsync(CancellationToken cancelamento);
+    Task<bool> DisponivelSemGravacaoAsync(CancellationToken cancelamento);
 }
 
 /// <summary>
@@ -65,7 +38,7 @@ internal static class EndpointSaude
     public static IEndpointRouteBuilder MapearSaude(this IEndpointRouteBuilder rotas)
     {
         rotas.MapGet("/saude", async (VerificadorSaude verificador, CancellationToken cancelamento) =>
-                await verificador.DisponivelAsync(cancelamento)
+                await verificador.DisponivelSemGravacaoAsync(cancelamento)
                     ? Results.Json(new { status = "ok" })
                     : Results.Json(new { status = "indisponivel" }, statusCode: StatusCodes.Status503ServiceUnavailable))
             .AllowAnonymous()

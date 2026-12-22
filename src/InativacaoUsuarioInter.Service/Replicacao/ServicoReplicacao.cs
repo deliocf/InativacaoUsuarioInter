@@ -73,6 +73,7 @@ internal sealed partial class ServicoReplicacao(
             return;
         }
 
+        agenda.IniciarCiclo();
         foreach (var entrega in await estado.ListarEntregasPendentesAsync(cancelamento))
         {
             if (dependencias.Indisponivel(Dependencias.Replicacao))
@@ -90,6 +91,7 @@ internal sealed partial class ServicoReplicacao(
             if (!File.Exists(origem) && !await RestaurarNaFilaAsync(origem, entrega.Hash, cancelamento))
             {
                 LogOrigemAusente(logger, entrega.NomeOutput);
+                agenda.DescartarSonda(entrega.Hash, entrega.NomeOutput);
                 continue;
             }
 
@@ -114,19 +116,47 @@ internal sealed partial class ServicoReplicacao(
             atividade?.SetTag(Instrumentacao.Atributos.Tentativa, tentativa);
             ResultadoEnvio resultado;
             Exception? falhaTentativa = null;
+            var requisicao = 0;
             try
             {
                 resultado = await pipelines.ExecutarAsync(
                     Dependencias.Replicacao,
                     async ct =>
                     {
+                        // Cada requisição HTTP, inclusive as retentativas do pipeline no ciclo, é registrada (FR-025, T094).
+                        requisicao++;
                         try
                         {
-                            return await clienteApi.EnviarAsync(nome, conteudo, ct);
+                            var resposta = await clienteApi.EnviarAsync(nome, conteudo, ct);
+                            if (resposta.Tipo != TipoResultadoEnvio.ConteudoInvalido)
+                            {
+                                var situacao = resposta.Tipo == TipoResultadoEnvio.Entregue ? "Entregue" : UltimaFalha(resposta);
+                                LogRequisicao(
+                                    logger,
+                                    resposta.Tipo is TipoResultadoEnvio.Entregue or TipoResultadoEnvio.DestinoOcupado ? LogLevel.Information : LogLevel.Warning,
+                                    requisicao,
+                                    entrega.NomeOutput,
+                                    situacao,
+                                    tentativa,
+                                    ClienteApiCondominio.Descrever(resposta.CodigoHttp),
+                                    resposta.Correlacao ?? "-");
+                            }
+
+                            return resposta;
                         }
                         catch (Exception falha) when (falha is not OperationCanceledException || !cancelamento.IsCancellationRequested)
                         {
                             falhaTentativa = falha;
+                            var http = falha as ApiCondominioTransitoriaException;
+                            LogRequisicao(
+                                logger,
+                                LogLevel.Warning,
+                                requisicao,
+                                entrega.NomeOutput,
+                                http?.UltimaFalha ?? pipelines.Classificar(Dependencias.Replicacao, falha).Categoria.ToString(),
+                                tentativa,
+                                ClienteApiCondominio.Descrever(http?.StatusCode),
+                                http?.Correlacao ?? "-");
                             throw;
                         }
                     },
@@ -141,6 +171,10 @@ internal sealed partial class ServicoReplicacao(
                 var http = causa as ApiCondominioTransitoriaException;
                 var falha = http?.UltimaFalha ?? erro.Categoria.ToString();
                 dependencias.MarcarIndisponivel(Dependencias.Replicacao, erro, relogio.GetUtcNow());
+
+                // Fila suspensa por 401: resposta transitória da sonda não prova o token; a suspensão é renovada e a
+                // próxima sonda só sai no intervalo seguinte (no máximo uma por intervalo, FR-023, T112).
+                agenda.ManterSuspensao(espera: null);
                 await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, falha, cancelamento);
                 Marcar(atividade, "transitoria", falha, http?.StatusCode);
                 LogTentativa(logger, LogLevel.Warning, entrega.NomeOutput, falha, tentativa, ClienteApiCondominio.Descrever(http?.StatusCode), http?.Correlacao ?? "-");
@@ -153,7 +187,9 @@ internal sealed partial class ServicoReplicacao(
                 var falha = UltimaFalha(resultado);
                 await estado.RegistrarFalhaEntregaAsync(entrega.Hash, entrega.NomeOutput, falha, cancelamento);
                 Agendar(entrega, resultado);
-                Marcar(atividade, resultado.Tipo == TipoResultadoEnvio.DestinoOcupado ? "transitoria" : "definitiva", falha, resultado.CodigoHttp);
+                // 409 e 429 são condições passageiras do destino (contracts/entrega-inter.md): transitórias (T109).
+                var classe = resultado.Tipo is TipoResultadoEnvio.DestinoOcupado or TipoResultadoEnvio.Adiada ? "transitoria" : "definitiva";
+                Marcar(atividade, classe, falha, resultado.CodigoHttp);
                 LogTentativa(
                     logger,
                     resultado.Tipo == TipoResultadoEnvio.DestinoOcupado ? LogLevel.Information : LogLevel.Warning,
@@ -332,21 +368,32 @@ internal sealed partial class ServicoReplicacao(
             case TipoResultadoEnvio.Recusada when resultado.CodigoHttp == 401:
                 // Token recusado: vale para a fila inteira; uma sonda por intervalo (nunca leva a API a responder 429).
                 agenda.SuspenderDependencia();
-                break;
-            case TipoResultadoEnvio.Recusada:
-                agenda.RegistrarRecusa(entrega.Hash, entrega.NomeOutput);
-                agenda.LiberarDependencia();
-                break;
+                return;
             case TipoResultadoEnvio.ConteudoInvalido:
+                // Nada foi enviado, então o token não foi testado: se era a sonda, a próxima entrega assume (T080).
+                agenda.RegistrarRecusa(entrega.Hash, entrega.NomeOutput);
+                agenda.DescartarSonda(entrega.Hash, entrega.NomeOutput);
+                return;
+            case TipoResultadoEnvio.Recusada:
                 agenda.RegistrarRecusa(entrega.Hash, entrega.NomeOutput);
                 break;
             case TipoResultadoEnvio.Adiada:
                 agenda.RegistrarAdiamento(entrega.Hash, entrega.NomeOutput, resultado.RetryAfter);
                 break;
             case TipoResultadoEnvio.DestinoOcupado:
-                // 409: tenta de novo no próximo ciclo (máximo 1 por ciclo); o token foi aceito.
-                agenda.LiberarDependencia();
+                // 409: tenta de novo no próximo ciclo (máximo 1 por ciclo).
                 break;
+        }
+
+        // Fila suspensa por 401: só uma resposta posterior à checagem do token a libera (T103). As demais (429, 400
+        // FORMULARIO_INVALIDO, 3xx/403/404/405) encerram as tentativas da fila no ciclo, sem promover outra sonda (T097).
+        if (ClienteApiCondominio.TokenAceito(resultado))
+        {
+            agenda.LiberarDependencia();
+        }
+        else
+        {
+            agenda.ManterSuspensao(resultado.Tipo == TipoResultadoEnvio.Adiada ? resultado.RetryAfter : null);
         }
     }
 
@@ -379,6 +426,10 @@ internal sealed partial class ServicoReplicacao(
             File.Delete(caminho);
         }
     }
+
+    [LoggerMessage(Message = "Requisição {Requisicao} da entrega de {Arquivo} à APICondominio: {Situacao} (tentativa {Tentativa}, HTTP {CodigoHttp}, correlação {Correlacao}).")]
+    private static partial void LogRequisicao(
+        ILogger logger, LogLevel level, int requisicao, string arquivo, string situacao, int tentativa, string codigoHttp, string correlacao);
 
     [LoggerMessage(Message = "Entrega de {Arquivo} à APICondominio: {Situacao} (tentativa {Tentativa}, HTTP {CodigoHttp}, correlação {Correlacao}).")]
     private static partial void LogTentativa(ILogger logger, LogLevel level, string arquivo, string situacao, int tentativa, string codigoHttp, string correlacao);

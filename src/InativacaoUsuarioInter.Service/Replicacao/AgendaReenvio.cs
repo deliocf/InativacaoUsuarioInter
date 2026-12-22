@@ -11,7 +11,8 @@ namespace InativacaoUsuarioInter.Service.Replicacao;
 /// os demais não são afetados.</item>
 /// <item>429: o arquivo volta depois do <c>Retry-After</c> (sem o cabeçalho, <c>APICondominio:EsperaPadrao429Minutos</c>).</item>
 /// <item>401: a fila inteira fica suspensa pelo mesmo intervalo; depois, só a primeira entrega elegível é tentada, como
-/// sonda; quando a sonda é aceita, as demais voltam no mesmo ciclo.</item>
+/// sonda; quando a resposta da sonda prova que o token foi aceito, as demais voltam no mesmo ciclo. Resposta da sonda
+/// que não prova o token (429, formulário recusado antes do token, 3xx/403/404/405) mantém a suspensão (T097, T103).</item>
 /// </list>
 /// Usa o relógio de domínio (<see cref="TimeProvider"/>), simulado nos testes.
 /// </summary>
@@ -61,8 +62,38 @@ public sealed class AgendaReenvio(IOptions<APICondominioOptions> opcoes, TimePro
                 return false;
             }
 
+            // Sonda em espera própria (ex.: conteúdo inválido) não pode ser enviada: deixa de bloquear a fila (T080).
+            if (_sonda is { } atual && _proximaTentativa.TryGetValue(atual, out var esperaSonda) && esperaSonda > agora)
+            {
+                _sonda = null;
+            }
+
             _sonda ??= chave;
             return _sonda == chave;
+        }
+    }
+
+    /// <summary>
+    /// Início de um ciclo de entrega: a sonda é escolhida de novo entre as pendentes do ciclo, para que uma entrega que
+    /// saiu da fila (ou não pôde ser enviada) nunca bloqueie as demais (T080, SC-003a). A suspensão por 401 não muda.
+    /// </summary>
+    public void IniciarCiclo()
+    {
+        lock (_trava)
+        {
+            _sonda = null;
+        }
+    }
+
+    /// <summary>A sonda não pôde ser enviada (origem ausente, conteúdo inválido): a próxima entrega elegível assume.</summary>
+    public void DescartarSonda(string hash, string nomeOutput)
+    {
+        lock (_trava)
+        {
+            if (_sonda == (hash, nomeOutput))
+            {
+                _sonda = null;
+            }
         }
     }
 
@@ -113,7 +144,26 @@ public sealed class AgendaReenvio(IOptions<APICondominioOptions> opcoes, TimePro
         }
     }
 
-    /// <summary>A API aceitou o token de novo (a sonda não recebeu 401): todas as entregas voltam a ser elegíveis.</summary>
+    /// <summary>
+    /// A sonda teve resposta que não prova o token (T097, T103): a fila continua suspensa, sem outra sonda neste ciclo,
+    /// até <paramref name="espera"/> (o <c>Retry-After</c> de um 429) ou, sem ela, o intervalo de reenvio. Sem suspensão
+    /// em curso, nada muda.
+    /// </summary>
+    public void ManterSuspensao(TimeSpan? espera)
+    {
+        lock (_trava)
+        {
+            if (_suspensaAte is null)
+            {
+                return;
+            }
+
+            _suspensaAte = relogio.GetUtcNow() + (espera is { } valor && valor > TimeSpan.Zero ? valor : Intervalo);
+            _sonda = null;
+        }
+    }
+
+    /// <summary>A resposta provou que a API aceitou o token: todas as entregas voltam a ser elegíveis.</summary>
     public void LiberarDependencia()
     {
         lock (_trava)

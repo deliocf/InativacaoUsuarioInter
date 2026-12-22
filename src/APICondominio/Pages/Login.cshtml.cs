@@ -13,6 +13,9 @@ public sealed class LoginModel(SignInManager<Usuario> entrada, UserManager<Usuar
 {
     public const string MensagemFalha = "Usuário ou senha inválidos.";
 
+    /// <summary>Página inicial relativa à aplicação, que pode estar num diretório virtual do IIS (T126).</summary>
+    internal const string PaginaInicial = "~/";
+
     [BindProperty]
     public string? Usuario { get; set; }
 
@@ -21,7 +24,7 @@ public sealed class LoginModel(SignInManager<Usuario> entrada, UserManager<Usuar
 
     public string? Erro { get; private set; }
 
-    public IActionResult OnGet() => User.Identity?.IsAuthenticated == true ? LocalRedirect("/") : Page();
+    public IActionResult OnGet() => User.Identity?.IsAuthenticated == true ? LocalRedirect(PaginaInicial) : Page();
 
     public async Task<IActionResult> OnPostAsync(string? returnUrl = null)
     {
@@ -45,6 +48,6 @@ public sealed class LoginModel(SignInManager<Usuario> entrada, UserManager<Usuar
             return RedirectToPage("/TrocarSenha");
         }
 
-        return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl : "/");
+        return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl : PaginaInicial);
     }
 }

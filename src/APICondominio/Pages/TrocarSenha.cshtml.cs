@@ -55,17 +55,20 @@ public sealed class TrocarSenhaModel(UserManager<Usuario> usuarios, SignInManage
             return RedirectToPage("/Login");
         }
 
+        // Senha e fim da troca obrigatória vão na mesma atualização (T122): uma queda ou conflito não deixa a senha nova com a
+        // troca ainda pendente. Se a troca falhar, nada foi gravado e o valor em memória volta ao que era.
+        var trocaPendente = usuario.TrocaSenhaObrigatoria;
+        usuario.TrocaSenhaObrigatoria = false;
         var resultado = await usuarios.ChangePasswordAsync(usuario, SenhaAtual ?? string.Empty, NovaSenha ?? string.Empty);
         if (!resultado.Succeeded)
         {
+            usuario.TrocaSenhaObrigatoria = trocaPendente;
             Erros.AddRange(resultado.Errors.Select(e => e.Description).Distinct(StringComparer.Ordinal));
             return Page();
         }
 
-        usuario.TrocaSenhaObrigatoria = false;
-        await usuarios.UpdateAsync(usuario);
         await entrada.RefreshSignInAsync(usuario);
         TempData["Aviso"] = AvisoSucesso;
-        return LocalRedirect("/");
+        return LocalRedirect(LoginModel.PaginaInicial);
     }
 }

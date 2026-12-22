@@ -63,6 +63,13 @@ public static class Aplicacao
         Opcoes<SessaoOptions, ValidadorSessao>(servicos, configuracao, SessaoOptions.Secao);
         Opcoes<SenhaOptions, ValidadorSenha>(servicos, configuracao, SenhaOptions.Secao);
         Opcoes<ResilienciaDestinoOptions, ValidadorResilienciaDestino>(servicos, configuracao, ResilienciaDestinoOptions.Secao);
+        Opcoes<SaudeOptions, ValidadorSaude>(servicos, configuracao, SaudeOptions.Secao);
+        Opcoes<DesligamentoOptions, ValidadorDesligamento>(servicos, configuracao, DesligamentoOptions.Secao);
+
+        // Parada graciosa (T132). O host lê este prazo ao ser construído, antes da validação da partida: por isso a chave é lida
+        // direto da configuração, e um valor fora da regra é recusado logo depois, com a mensagem da chave.
+        servicos.AddOptions<HostOptions>().Configure<IConfiguration>((h, c) => h.ShutdownTimeout = TimeSpan.FromSeconds(
+            c.GetValue($"{DesligamentoOptions.Secao}:{nameof(DesligamentoOptions.TimeoutSegundos)}", new DesligamentoOptions().TimeoutSegundos)));
         servicos.AddOptions<TelemetriaOptions>().Bind(configuracao.GetSection(TelemetriaOptions.Secao));
 
         // Caminhos aceitam variáveis de ambiente (%ProgramData%, %TEMP%), expandidas antes da validação.
@@ -111,6 +118,8 @@ public static class Aplicacao
         servicos.AddSingleton<LimitadorConcorrencia>();
         servicos.AddSingleton<VerificadorToken>();
         servicos.AddSingleton<LimitadorTentativasToken>();
+        servicos.AddSingleton<VerificadorDestino>();
+        servicos.AddSingleton<VerificadorDados>();
         servicos.AddScoped<VerificadorSaude>();
         servicos.AddHostedService<InicializacaoAplicacao>();
         servicos.AddSingleton<LimpezaTemporarios>();
@@ -161,6 +170,18 @@ public static class Aplicacao
         {
             ramo.UseExceptionHandler("/Erro");
             ramo.UseHttpsRedirection();
+
+            // Todo formulário das páginas tem prazo de leitura, inclusive o anônimo de /Login (T123). Na integração, o prazo
+            // começa no endpoint, depois de obtida a vaga.
+            ramo.Use((contexto, proximo) =>
+            {
+                if (HttpMethods.IsPost(contexto.Request.Method))
+                {
+                    CorpoComPrazo.Aplicar(contexto);
+                }
+
+                return proximo(contexto);
+            });
         });
         app.UseStaticFiles();
         app.UseRouting();
@@ -177,10 +198,9 @@ public static class Aplicacao
     /// <summary>Falha não tratada em <c>/api/*</c>: 500 <c>FALHA/ERRO_INTERNO</c>, sem detalhe de exceção.</summary>
     private static async Task ResponderErroApiAsync(HttpContext contexto)
     {
-        var correlacao = Activity.Current?.TraceId.ToHexString() ?? contexto.TraceIdentifier;
         contexto.Response.StatusCode = StatusCodes.Status500InternalServerError;
         await contexto.Response.WriteAsJsonAsync(
-            RespostaRecebimento.Criar(ResultadoRecebimento.Falha, CodigosRecebimento.ErroInterno, null, correlacao),
+            RespostaRecebimento.Criar(ResultadoRecebimento.Falha, CodigosRecebimento.ErroInterno, null, CorrelacaoRequisicao.Obter(contexto)),
             RespostaRecebimento.Json,
             contentType: "application/json; charset=utf-8");
     }

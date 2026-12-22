@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using APICondominio.Configuracao;
@@ -26,16 +27,46 @@ public interface IEscritorAuditoria
 }
 
 /// <summary>
+/// A linha não foi confirmada no arquivo: fila cheia ou prazo esgotado (T129). É uma <see cref="IOException"/> para que os
+/// chamadores a tratem como qualquer falha de gravação da auditoria.
+/// </summary>
+public sealed class AuditoriaIndisponivelException : IOException
+{
+    public AuditoriaIndisponivelException()
+    {
+    }
+
+    public AuditoriaIndisponivelException(string message)
+        : base(message)
+    {
+    }
+
+    public AuditoriaIndisponivelException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
 /// Research R-09: <c>&lt;DiretorioDados&gt;\Logs\log_recebimento.log</c>, somente acréscimo, um escritor por processo
 /// (<see cref="SemaphoreSlim"/>), um único <c>Write</c> por linha seguido de <c>Flush(true)</c>, compartilhado para leitura.
+/// A fila tem teto (<c>Armazenamento:FilaMaximaAuditoria</c>), e cada linha, prazo
+/// (<c>Armazenamento:TimeoutAuditoriaSegundos</c>): um disco parado prende uma thread, e não todas as respostas (T129).
+/// Quem desiste na fila não grava nada; uma gravação já iniciada nunca é interrompida e só libera a vez quando termina, para
+/// que nenhuma linha saia cortada ou misturada.
 /// </summary>
-internal sealed class EscritorAuditoria(IOptions<ArmazenamentoOptions> armazenamento, TimeProvider relogio) : IEscritorAuditoria, IDisposable
+internal sealed class EscritorAuditoria(IOptions<ArmazenamentoOptions> armazenamento, IPontoFalhaApi pontoFalha, TimeProvider relogio)
+    : IEscritorAuditoria, IDisposable
 {
     public const string NomeArquivo = "log_recebimento.log";
     public const int TamanhoMaximoCampo = 200;
 
     private static readonly UTF8Encoding Utf8SemBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly SemaphoreSlim _trava = new(1, 1);
+    private int _pendentes;
+
+    /// <summary>Linhas com alguém esperando, na fila ou em gravação.</summary>
+    internal int Pendentes => Volatile.Read(ref _pendentes);
 
     public string Caminho => Path.Combine(armazenamento.Value.DiretorioLogs, NomeArquivo);
 
@@ -43,12 +74,49 @@ internal sealed class EscritorAuditoria(IOptions<ArmazenamentoOptions> armazenam
     {
         ArgumentNullException.ThrowIfNull(linha);
         var bytes = Utf8SemBom.GetBytes(Formatar(linha, relogio.GetLocalNow()));
-        await _trava.WaitAsync(cancelamento);
+        var prazo = TimeSpan.FromSeconds(armazenamento.Value.TimeoutAuditoriaSegundos);
+        var inicio = Stopwatch.GetTimestamp();
         try
         {
+            // A linha em gravação não ocupa lugar na fila.
+            if (Interlocked.Increment(ref _pendentes) > armazenamento.Value.FilaMaximaAuditoria + 1)
+            {
+                throw new AuditoriaIndisponivelException("A fila da auditoria está cheia (Armazenamento:FilaMaximaAuditoria).");
+            }
+
+            if (!await _trava.WaitAsync(prazo, cancelamento))
+            {
+                throw PrazoEsgotado();
+            }
+
+            // A partir daqui quem libera a vez é a própria gravação, mesmo abandonada.
+            var gravacao = Task.Run(() => Gravar(bytes), CancellationToken.None);
+            var restante = prazo - Stopwatch.GetElapsedTime(inicio);
+            await gravacao.WaitAsync(restante > TimeSpan.Zero ? restante : TimeSpan.Zero, cancelamento);
+        }
+        catch (TimeoutException)
+        {
+            throw PrazoEsgotado();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendentes);
+        }
+    }
+
+    private static AuditoriaIndisponivelException PrazoEsgotado() =>
+        new("A auditoria não foi gravada no prazo (Armazenamento:TimeoutAuditoriaSegundos).");
+
+    private void Gravar(byte[] linha)
+    {
+        try
+        {
+            pontoFalha.Atingido(PontoFalhaApi.GravacaoAuditoria);
             Directory.CreateDirectory(armazenamento.Value.DiretorioLogs);
-            await using var escrita = new FileStream(Caminho, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.Asynchronous);
-            await escrita.WriteAsync(bytes, cancelamento);
+
+            // Sem buffer: a linha inteira vai ao arquivo numa única gravação.
+            using var escrita = new FileStream(Caminho, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 0);
+            escrita.Write(linha);
             escrita.Flush(flushToDisk: true);
         }
         finally

@@ -30,8 +30,8 @@
 | Área | Arquivos |
 | --- | --- |
 | APICondominio, composição e configuração | `src/APICondominio/{Program.cs, Aplicacao.cs, InicializacaoAplicacao.cs, APICondominio.csproj, appsettings.json, appsettings.Development.json, web.config, Properties/launchSettings.json}`, `Configuracao/{FontesConfiguracao, Opcoes, Validadores}.cs` |
-| Recebimento | `Recebimento/{EndpointArquivos, GravadorDestino, ValidadorNomeArquivo, VerificadorToken, LimitadorTentativasToken, LimitadorConcorrencia, LimpezaTemporarios, PontoFalhaApi, ResultadoRecebimento}.cs`, `Resiliencia/PipelineDestino.cs`, `Auditoria/EscritorAuditoria.cs`, `Saude/EndpointSaude.cs`, `Telemetria/Instrumentacao.cs`, `Testes/InjetorRespostasTeste.cs` (só no ambiente `Testing`) |
-| Identidade | `Identidade/{Usuario, ContextoIdentidade, ComposicaoIdentidade, SeedUsuarioInicial, ValidadorSenhaInicial, FabricaClaims, FiltroTrocaSenhaObrigatoria, DescritorErrosPortugues, VerificacaoBaseUsuarios, GeradorBaseRecuperacao}.cs`, `Identidade/Migrations/*` |
+| Recebimento | `Recebimento/{EndpointArquivos, GravadorDestino, ValidadorNomeArquivo, VerificadorToken, LimitadorTentativasToken, LimitadorConcorrencia, LimpezaTemporarios, PontoFalhaApi, ResultadoRecebimento}.cs`, `Resiliencia/PipelineDestino.cs`, `Auditoria/EscritorAuditoria.cs`, `Saude/{EndpointSaude, VerificadorDestino, VerificadorDados, VerificacaoCompartilhada}.cs`, `Telemetria/Instrumentacao.cs`, `Testes/InjetorRespostasTeste.cs` (só no ambiente `Testing`) |
+| Identidade | `Identidade/{Usuario, ContextoIdentidade, ComposicaoIdentidade, SeedUsuarioInicial, ValidadorSenhaInicial, FabricaClaims, FiltroTrocaSenhaObrigatoria, DescritorErrosPortugues, VerificacaoBaseUsuarios, AcessoBase, RepositorioUsuarios, TravaMigracao, AutenticacaoNaPaginaErro, GeradorBaseRecuperacao}.cs`, `Identidade/Migrations/*` |
 | Interface web | `Pages/{Login, TrocarSenha, Sair, Erro, Index}.cshtml(.cs)`, `Pages/Saude/Detalhe.cshtml(.cs)`, `Pages/Shared/_Layout.cshtml`, `Pages/_ViewImports.cshtml`, `Pages/_ViewStart.cshtml`, `wwwroot/css/site.css` |
 | Serviço Inter | `src/InativacaoUsuarioInter.Service/Replicacao/{ClienteApiCondominio, EnderecoApiCondominio, AgendaReenvio}.cs` |
 | Testes da API | `tests/APICondominio.Tests/**` (Unit, Contract, Integration, InjecaoFalhas; fixture `FabricaApi` com Kestrel real e `NavegadorTeste`) |
@@ -73,15 +73,15 @@ Os desvios em relação às tarefas estão registrados em [tasks.md, "Notas de i
 
 ## 4. Resultados dos testes
 
-Execução final em 2026-12-18 (T078): `dotnet build src/InativacaoUsuarioInter.Service.slnx -warnaserror` → 0 avisos, 0 erros; `dotnet test --solution src/InativacaoUsuarioInter.Service.slnx` com Docker Desktop ativo (SQL Server em Testcontainers).
+Execução final em 2026-12-19, depois da Phase 16 (Convergence, T132–T135): `dotnet build src/InativacaoUsuarioInter.Service.slnx -warnaserror` → 0 avisos, 0 erros; `dotnet test` em cada projeto de teste com Docker Desktop ativo (SQL Server em Testcontainers).
 
-| Suíte | Total | Aprovados | Ignorados | Falhas | Duração |
-| --- | --- | --- | --- | --- | --- |
-| `InativacaoUsuarioInter.Tests.Unit` | 180 | 180 | 0 | 0 | 23 s |
-| `InativacaoUsuarioInter.Tests.Contract` | 83 | 83 | 0 | 0 | 1 min 23 s |
-| `InativacaoUsuarioInter.Tests.Integration` (inclui injeção de falhas e `Performance/CargaTests`) | 110 | 109 | 1 | 0 | 5 min 59 s |
-| `APICondominio.Tests` (Unit, Contract, Integration, InjecaoFalhas) | 252 | 252 | 0 | 0 | 1 min 06 s |
-| **Total** | **625** | **624** | **1** | **0** | 6 min 01 s |
+| Suíte | Total | Aprovados | Ignorados | Falhas |
+| --- | --- | --- | --- | --- |
+| `InativacaoUsuarioInter.Tests.Unit` | 217 | 217 | 0 | 0 |
+| `InativacaoUsuarioInter.Tests.Contract` | 83 | 83 | 0 | 0 |
+| `InativacaoUsuarioInter.Tests.Integration` (inclui injeção de falhas e `Performance/CargaTests`) | 116 | 115 | 1 | 0 |
+| `APICondominio.Tests` (Unit, Contract, Integration, InjecaoFalhas) | 367 | 367 | 0 | 0 |
+| **Total** | **783** | **782** | **1** | **0** |
 
 O teste ignorado é o cenário opcional com LocalDb (habilitado só por variável de ambiente), o mesmo das features 001/002.
 
@@ -90,7 +90,63 @@ Verificações adicionais:
 - CA-22: SHA-256 de `src/InativacaoUsuarioInter.Service/appsettings.json` = `674a6bd2…b60bc5`, igual ao valor registrado antes da feature.
 - FR-030: `git diff --exit-code -- src/InativacaoUsuarioInter.Setup` sem diferenças.
 - Quickstart manual (seções 3–5, executável compilado, HTTPS local com certificado de desenvolvimento): `/saude` 200; `/Login` 200; `/` sem sessão → 302 para `/Login`; POST válido 201 `CRIADO` com o arquivo idêntico em `Input`; repetição 200 `IDENTICO`; conteúdo divergente 409 `CONFLITO`; token errado 401 `TOKEN_INVALIDO`; quatro linhas de auditoria em `Logs/log_recebimento.log`; nenhuma ocorrência do token ou da senha inicial no log do processo. `gerar-base-recuperacao --saida` gerou a base com `Admin` (troca obrigatória e bloqueio ativos), recusou sobrescrever (código 1) e exigiu `--saida` (código 1), sem imprimir a senha.
-- O roteiro em IIS (seção 6 do quickstart) não foi executado neste ambiente: não há IIS na estação de desenvolvimento. Ele fica para a homologação, seguindo `docs/apicondominio/instalacao.md`.
+- IIS Express in-process, com a aplicação publicada e HTTPS: respostas do contrato (201, 200, 413 pequeno e de 5 MB, 503 no envio lento), envio abortado auditado como `FALHA` e parada com um envio em andamento concluído com 201 (T132).
+- O roteiro no IIS do servidor (seção 6 do quickstart) não foi executado: a estação de desenvolvimento só tem o IIS Express. Ele fica para a homologação, seguindo `docs/apicondominio/instalacao.md`.
+
+### Convergência (`/speckit-converge`)
+
+Uma auditoria somente leitura de código e docs contra spec, plan, research e contratos encontrou 15 lacunas (nenhuma CRITICAL/HIGH; 5 MEDIUM, 10 LOW), registradas como T080–T094 em [tasks.md](./tasks.md) e implementadas com testes: sonda do 401 que podia travar a fila do Inter (T080), pastas dentro da área publicada (T081), upload muito acima do limite sem mensagem nem auditoria (T082), faixa de tamanho acima do limite do IIS (T083), `/saude` anônimo que gravava e consultava a base (T084), campos repetidos (T085), link simbólico com 409 em vez de 400 (T086), limites do formulário que não são de tamanho (T087), auditoria de tentativa interrompida e de início de bloqueio (T088, T089), arquivo `-journal` na recuperação (T090), classificação de 408 e de códigos não listados (T091), alinhamentos de contrato e documentação (T092, T093) e log por requisição HTTP (T094).
+
+Uma segunda convergência encontrou 11 lacunas, registradas como T095–T105 e implementadas com testes:
+- duas violações da constituição (CRITICAL): o span `destino.gravar` sem `resultado`/`tentativa` (T095, Princípio IV) e a falta de injeção de latência acima do timeout e de bloqueio intermitente no destino da API (T096, Princípio V);
+- a sonda do 401 que, ao receber 429 ou outra resposta anterior à checagem do token, promovia outra entrega ou liberava a fila (T097, T103);
+- o `maxAllowedContentLength` de 4 MiB que fazia o IIS responder 404.13 sem auditoria (T098);
+- no upload, POST sem formulário com 500 (T099), exceção inesperada sem auditoria (T100) e recusa por antiforgery sem auditoria (T101), além do motivo "formulário inválido" no contrato da interface (T102);
+- os nomes reservados `COM¹–³`, `LPT¹–³`, `CONIN$` e `CONOUT$` (T104);
+- `TimeoutConexaoSegundos` no `appsettings.example.json` (T105).
+
+Uma terceira convergência, feita por três revisores independentes e somente leitura (API, interface web e Inter), encontrou 11 lacunas. Elas foram registradas como T106–T116 e implementadas com testes:
+- quatro violações da constituição (CRITICAL):
+  - spans da API sem `resultado` e sem métricas no caminho de exceção, e sem o atributo `instancia` (T106);
+  - recusas e falhas do upload fora do span raiz (T107);
+  - cenários de falha do destino sem asserção de auditoria, classificação e telemetria, e sem o teste de queda seguida de reenvio (T108);
+  - cenários de falha da APICondominio no Inter sem asserção de telemetria (T109). Ao escrever esses testes apareceu um defeito: o 429 era classificado como `definitiva`.
+- E/S síncrona do destino que ignorava o timeout (T110);
+- cliente que desiste no meio do corpo auditado como `INVALIDO` em vez de `FALHA` (T111);
+- sonda com erro transitório repetida a cada ciclo durante a suspensão do 401 (T112);
+- exceção à regra do antiforgery para formulário ilegível, documentada (T113);
+- alinhamentos de documentação (T114–T116).
+
+Uma quarta convergência, em 2026-12-19, encontrou 6 lacunas, registradas como T117–T122 e implementadas com testes:
+- duas violações da constituição (CRITICAL), ambas com o destino parado (compartilhamento de rede que não responde):
+  - a limpeza depois de uma falha segurava a resposta além do timeout (T117);
+  - `/saude`, `/saude/detalhe` e a limpeza de temporários não tinham prazo, e cada requisição anônima prendia uma thread (T118, nova chave `Saude:TimeoutSegundos`);
+- requisições já abertas quando o bloqueio da origem começava ainda tinham o token conferido e podiam receber 201 (T119);
+- a `correlacao` do 500 e da página `/Erro` não localizava o trace do recebimento (T120);
+- conexão derrubada e erro de disco do servidor podiam ser auditados como formulário inválido (T121);
+- a troca de senha era gravada em duas atualizações, e a falha da segunda era ignorada (T122).
+
+Uma quinta convergência, em 2026-12-19, encontrou 4 lacunas, registradas como T123–T126 e implementadas com testes:
+- três violações da constituição (CRITICAL):
+  - a leitura do formulário e a espera por uma vaga não tinham prazo: 16 conexões lentas e sem token paravam o recebimento (T123, nova chave `Recebimento:TimeoutRecepcaoSegundos`);
+  - a consulta a `InputFolder:Path` na partida não tinha prazo (T124);
+  - o span `identidade.seed` usava valores de `resultado` fora dos previstos e terminava sem classificação na falha (T125);
+- os redirecionamentos para a página inicial saíam da aplicação quando ela está num diretório virtual (T126).
+
+Uma sexta convergência, em 2026-12-19, encontrou 5 lacunas, registradas como T127–T131 e implementadas com testes. Todas violavam a constituição (CRITICAL):
+- uma queda no meio da partida deixava uma trava de migração que impedia a aplicação de subir de novo (T127, nova chave `Armazenamento:TimeoutMigracaoSegundos`);
+- `Armazenamento:SqliteBusyTimeoutMs` não limitava a espera por uma base bloqueada: o login levava 30 s (T128). Na correção apareceu outro defeito, também resolvido: com a sessão aberta, a página de erro saía vazia;
+- a auditoria não tinha teto de fila nem prazo, e um disco parado segurava todas as respostas (T129, novas chaves `Armazenamento:TimeoutAuditoriaSegundos` e `Armazenamento:FilaMaximaAuditoria`);
+- as consultas ao destino na partida e na saúde não tinham span (T130);
+- o comando de recuperação usava um prazo fixo e classificava toda falha como transitória (T131).
+
+Uma sétima convergência, em 2026-12-19, sondou a aplicação no IIS Express e encontrou 4 lacunas, registradas como T132–T135 e implementadas com testes. Todas violavam a constituição (CRITICAL):
+- o prazo de desligamento era implícito, e o IIS cortava em 10 s um envio em andamento (T132, nova chave `Desligamento:TimeoutSegundos` e `shutdownTimeLimit` no `web.config`);
+- a saúde consultava o diretório de dados sem prazo: com o volume parado, 5 s configurados viravam 21 s (T133);
+- o prazo da base de usuários não valia para a abertura do arquivo, nem havia teto de acessos presos: logins anônimos levavam 21 s (T134, novas chaves `Armazenamento:MaxAcessosBase` e `Armazenamento:FilaMaximaBase`);
+- o comando de recuperação acessava `--saida` fora do prazo (T135).
+
+Riscos conhecidos, fora da spec atual: não há limite de conexões por origem, então uma origem insistente pode voltar a ocupar as vagas; e o Inter considera entregue qualquer HTTP 200, sem conferir o corpo da resposta (FR-021).
 
 ### Critérios de aceitação
 

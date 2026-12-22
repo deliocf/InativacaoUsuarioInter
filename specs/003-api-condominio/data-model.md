@@ -24,7 +24,7 @@ Esquema do ASP.NET Core Identity (EF Core, migrações versionadas no projeto), 
 | `SecurityStamp` | texto | trocado a cada troca de senha; diferente na cópia de recuperação → sessões antigas inválidas |
 | `ConcurrencyStamp` | texto | controle otimista do Identity |
 | `LockoutEnabled` / `LockoutEnd` / `AccessFailedCount` | bool / data / int | bloqueio após 5 falhas por 15 min (R-03) |
-| **`TrocaSenhaObrigatoria`** | bool | **novo**; `true` no seed e na cópia de recuperação; `false` após troca bem-sucedida |
+| **`TrocaSenhaObrigatoria`** | bool | **novo**; `true` no seed e na cópia de recuperação; `false` após troca bem-sucedida, gravado na mesma atualização da senha (T122) |
 | Demais colunas do Identity (`Email`, `PhoneNumber`, 2FA…) | — | não usadas |
 
 Tabelas `AspNetRoles`, `AspNetUserRoles`, `AspNetUserClaims`, `AspNetUserLogins`, `AspNetUserTokens`, `AspNetRoleClaims` existem pelo esquema padrão e ficam vazias. `__EFMigrationsHistory` registra a versão do esquema.
@@ -47,8 +47,11 @@ Admin[*]     --restauração da cópia (fora da aplicação)--> Admin[true] (Sec
 ### 1.2 Configuração da base
 
 - Local: `<Armazenamento:DiretorioDados>\database.db` (padrão `%ProgramData%\APICondominio`), fora da pasta publicada.
-- `PRAGMA journal_mode=DELETE`; `busy_timeout` = `Armazenamento:SqliteBusyTimeoutMs` (padrão 5000).
-- Migrações aplicadas na partida; falha de migração impede a partida (fail-fast).
+- `PRAGMA journal_mode=DELETE`, gravado na base depois das migrações (o EF Core a cria em WAL).
+- Espera por uma base bloqueada: `Armazenamento:SqliteBusyTimeoutMs` (padrão 5000) como tempo de comando, com `PRAGMA busy_timeout` de um décimo dele a cada conexão (T128).
+- Volume parado: o mesmo prazo vale para o acesso inteiro, inclusive a abertura do arquivo. No máximo `Armazenamento:MaxAcessosBase` (16) acessos ao mesmo tempo e `Armazenamento:FilaMaximaBase` (256) na fila. Cada acesso usa um contexto só dele; hash da senha, carimbo de segurança e `TrocaSenhaObrigatoria` vão num único `UPDATE` (T134).
+- Migrações aplicadas na partida; falha de migração impede a partida (fail-fast). Prazo: `Armazenamento:TimeoutMigracaoSegundos` (T127).
+- Trava entre partidas: o arquivo `database.db.migracao`, ao lado da base, aberto sem compartilhamento. Fica vazio e permanece no disco; não faz parte do backup.
 
 ## 2. APICondominio — outros estados
 
@@ -71,7 +74,7 @@ Enumeração usada na resposta HTTP, na tela de upload, na auditoria e na teleme
 | --- | --- | --- |
 | `CRIADO` | 201 | — |
 | `IDENTICO` | 200 | — |
-| `INVALIDO` | 400 | `CAMPO_AUSENTE`, `DADOS_VAZIOS`, `NOME_INVALIDO`, `EXTENSAO_NAO_ACEITA`, `FORMULARIO_INVALIDO` |
+| `INVALIDO` | 400 | `CAMPO_AUSENTE`, `DADOS_VAZIOS`, `NOME_INVALIDO`, `EXTENSAO_NAO_ACEITA`, `FORMULARIO_INVALIDO`, `HTTPS_OBRIGATORIO` |
 | `NAO_AUTORIZADO` | 401 | `TOKEN_INVALIDO` |
 | `CONFLITO` | 409 | `CONFLITO` |
 | `GRANDE_DEMAIS` | 413 | `LIMITE_EXCEDIDO` |
@@ -119,7 +122,7 @@ com_falhas --janela expira--> livre
 | `nome_destino` | nome enviado em `NomeArquivo` (nome do original, spec 002) |
 | `estado` | `NaoEntregue` → `Entregue` somente após 201/200 |
 | `tentativas` | incrementada a cada envio sem sucesso |
-| `ultima_falha` | valores existentes (`Timeout`, `Conexao`, `Permissao`, `Configuracao`, `Bloqueio`, `Desconhecida`, `DestinoOcupado`) **mais** `Recusada400`, `Recusada401`, `Recusada413`, `Adiada429`, `ConteudoInvalido` e `Http<código>` para 5xx (ex.: `Http500`, `Http503`) |
+| `ultima_falha` | valores existentes (`Timeout`, `Conexao`, `Permissao`, `Configuracao`, `Bloqueio`, `Desconhecida`, `DestinoOcupado`) **mais** `Recusada400`, `Recusada401`, `Recusada413`, `Adiada429`, `ConteudoInvalido` `Http<código>` para 5xx (ex.: `Http500`, `Http503`; 408 registra `Timeout`) e `Recusada<código>` para qualquer outro código não listado no contrato (ex.: `Recusada404`) |
 | `entregue_em`, `traceparent` | gravados na confirmação (traceparent do span `replicacao.enviar`, só no diário) |
 | `registrada_em` | inalterado (alerta de pendência) |
 
@@ -127,10 +130,11 @@ com_falhas --janela expira--> livre
 
 ```text
 NaoEntregue --201/200--> Entregue --limpeza--> (arquivo sai de Output)
-NaoEntregue --timeout/conexão/5xx--> NaoEntregue [Timeout|Conexao|Http5xx] (retry no ciclo; próximo ciclo)
+NaoEntregue --timeout/conexão/408/5xx--> NaoEntregue [Timeout|Conexao|Http5xx] (retry no ciclo; próximo ciclo)
 NaoEntregue --409--> NaoEntregue [DestinoOcupado] (próximo ciclo)
 NaoEntregue --429--> NaoEntregue [Adiada429] (após Retry-After)
-NaoEntregue --400/413/ConteudoInvalido--> NaoEntregue [Recusada*] (após 60 min, por arquivo)
+NaoEntregue --400/413/ConteudoInvalido--> NaoEntregue [Recusada400|Recusada413|ConteudoInvalido] (após 60 min, por arquivo)
+NaoEntregue --3xx/403/404/405/outro--> NaoEntregue [Recusada<código>] (após 60 min, por arquivo)
 NaoEntregue --401--> NaoEntregue [Recusada401] (fila inteira suspensa 60 min; 1 sonda)
 ```
 
@@ -140,8 +144,8 @@ Em nenhuma transição o arquivo sai de `Output` sem `Entregue`.
 
 | Campo | Regra |
 | --- | --- |
-| por entrega `(hash, nome_output)` → `proxima_tentativa` | definido por 400/413/429/`ConteudoInvalido` |
-| `suspensao_dependencia_ate` | definido por 401; enquanto ativo, só uma entrega (a primeira pendente) é tentada por intervalo, como sonda |
+| por entrega `(hash, nome_output)` → `proxima_tentativa` | definido por 400/413/429/`ConteudoInvalido` e pelos demais códigos `Recusada<código>` |
+| `suspensao_dependencia_ate` | definido por 401; renovado quando a resposta da sonda não prova o token (429 até o `Retry-After`; 400 `FORMULARIO_INVALIDO`/`HTTPS_OBRIGATORIO` ou sem código, 3xx/403/404/405 e falhas transitórias por mais 60 min); limpo por resposta que prova o token (contracts/entrega-inter.md "Fila suspensa por 401"). Enquanto ativo, só uma entrega (a primeira pendente) é tentada por intervalo, como sonda |
 
 Zera ao reiniciar o serviço → reinício dispara tentativa (FR-023).
 

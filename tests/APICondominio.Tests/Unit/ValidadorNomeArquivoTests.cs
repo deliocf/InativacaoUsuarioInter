@@ -40,6 +40,17 @@ public sealed class ValidadorNomeArquivoTests
         "LPT1.txt",
         "lpt9.txt",
         "CON .txt",
+
+        // T104: demais nomes reservados do Windows (dígitos sobrescritos e consoles).
+        "COM¹.txt",
+        "com².json",
+        "COM³",
+        "LPT¹.txt",
+        "lpt².txt",
+        "LPT³.json",
+        "CONIN$.txt",
+        "conout$",
+        "CONIN$ .txt",
         "arquivo.tmp",
         "arquivo.TMP",
         "x.apicondominio.tmp",

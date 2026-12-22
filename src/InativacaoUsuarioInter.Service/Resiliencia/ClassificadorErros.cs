@@ -28,6 +28,7 @@ internal static class ClassificadorErros
                 new(ClasseErro.Transitoria, CategoriaErro.Timeout),
             HttpRequestException => new(ClasseErro.Transitoria, CategoriaErro.Conexao),
             ApiCondominioTransitoriaException { StatusCode: 503 } => new(ClasseErro.Transitoria, CategoriaErro.Conexao),
+            ApiCondominioTransitoriaException { StatusCode: 408 } => new(ClasseErro.Transitoria, CategoriaErro.Timeout),
             ApiCondominioTransitoriaException => new(ClasseErro.Transitoria, CategoriaErro.Desconhecida),
             _ => ClassificadorErrosSql.Classificar(excecao)
                  ?? ClassificadorErrosIO.Classificar(excecao)

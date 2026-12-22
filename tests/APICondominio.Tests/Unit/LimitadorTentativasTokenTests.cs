@@ -12,6 +12,40 @@ public sealed class LimitadorTentativasTokenTests
     private readonly FakeTimeProvider _relogio = new(new DateTimeOffset(2026, 12, 18, 10, 0, 0, TimeSpan.Zero));
 
     [Fact]
+    public void T089_RegistrarFalha_informa_so_o_inicio_do_bloqueio()
+    {
+        var limitador = Criar();
+
+        var resultados = Enumerable.Range(0, 6).Select(_ => limitador.RegistrarFalha("203.0.113.10")).ToArray();
+
+        Assert.Equal([false, false, false, false, true, false], resultados);
+    }
+
+    [Fact]
+    public async Task T119_tentativas_simultaneas_nunca_passam_do_limite_de_validacoes()
+    {
+        var limitador = Criar();
+        var validacoes = 0;
+
+        var resultados = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(() => limitador.Tentar(
+            "203.0.113.10",
+            () =>
+            {
+                Interlocked.Increment(ref validacoes);
+                return false;
+            },
+            out var _))));
+
+        Assert.Equal(5, validacoes);
+        Assert.Equal(4, resultados.Count(r => r == TentativaToken.Recusada));
+        Assert.Single(resultados, r => r == TentativaToken.RecusadaComBloqueio);
+        Assert.Equal(59, resultados.Count(r => r == TentativaToken.OrigemBloqueada));
+        Assert.Equal(TentativaToken.OrigemBloqueada, limitador.Tentar("203.0.113.10", () => true, out var restante));
+        Assert.Equal(TimeSpan.FromMinutes(15), restante);
+        Assert.Equal(TentativaToken.Aceita, limitador.Tentar("198.51.100.7", () => true, out _));
+    }
+
+    [Fact]
     public void Cinco_falhas_em_15_min_bloqueiam_por_15_min()
     {
         var limitador = Criar();

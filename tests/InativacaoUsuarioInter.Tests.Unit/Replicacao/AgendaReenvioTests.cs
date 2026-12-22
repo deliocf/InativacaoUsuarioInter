@@ -161,4 +161,164 @@ public sealed class AgendaReenvioTests
 
         Assert.True(agenda.Elegivel("h1", "a.txt"));
     }
+
+    [Fact]
+    public void T080_sonda_descartada_por_nao_poder_ser_enviada_libera_a_proxima_no_mesmo_ciclo()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+        agenda.DescartarSonda("h1", "a.txt");
+
+        Assert.True(agenda.Elegivel("h2", "b.txt"));
+        Assert.True(agenda.EhSonda("h2", "b.txt"));
+        Assert.False(agenda.Elegivel("h3", "c.txt"));
+    }
+
+    [Fact]
+    public void T080_sonda_com_conteudo_invalido_nao_trava_a_fila()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+        agenda.RegistrarRecusa("h1", "a.txt");
+
+        // Mesmo ciclo: a sonda em espera própria deixa de bloquear; a próxima entrega vira sonda.
+        Assert.True(agenda.Elegivel("h2", "b.txt"));
+        Assert.True(agenda.EhSonda("h2", "b.txt"));
+    }
+
+    [Fact]
+    public void T080_sonda_que_saiu_da_fila_nao_bloqueia_o_ciclo_seguinte()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+
+        // Ciclo seguinte: h1 não está mais entre as pendentes (sem resposta registrada); outra entrega vira a sonda.
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h2", "b.txt"));
+        Assert.True(agenda.EhSonda("h2", "b.txt"));
+        Assert.False(agenda.Elegivel("h3", "c.txt"));
+    }
+
+    [Fact]
+    public void T097_429_na_sonda_mantem_a_fila_suspensa_ate_o_Retry_After_sem_nova_sonda_no_ciclo()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+
+        agenda.RegistrarAdiamento("h1", "a.txt", TimeSpan.FromMinutes(2));
+        agenda.ManterSuspensao(TimeSpan.FromMinutes(2));
+
+        // Mesmo ciclo: ninguém mais é tentado (o token não foi avaliado; nada prova que foi aceito).
+        Assert.True(agenda.DependenciaSuspensa);
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+        Assert.False(agenda.Elegivel("h3", "c.txt"));
+        _relogio.Advance(TimeSpan.FromSeconds(119));
+        agenda.IniciarCiclo();
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+
+        // Vencido o Retry-After, de novo uma única sonda.
+        _relogio.Advance(TimeSpan.FromSeconds(1));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+    }
+
+    [Fact]
+    public void T103_sonda_sem_prova_do_token_mantem_a_suspensao_pelo_intervalo()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+
+        agenda.RegistrarRecusa("h1", "a.txt");
+        agenda.ManterSuspensao(espera: null);
+
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+        _relogio.Advance(TimeSpan.FromMinutes(59));
+        agenda.IniciarCiclo();
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+        _relogio.Advance(TimeSpan.FromMinutes(1));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h2", "b.txt"));
+        Assert.True(agenda.EhSonda("h2", "b.txt"));
+    }
+
+    [Fact]
+    public void T112_sonda_com_falha_transitoria_nao_eh_repetida_antes_do_intervalo()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+
+        // Falha transitória (sem agenda própria do arquivo): a suspensão é renovada pelo intervalo.
+        agenda.ManterSuspensao(espera: null);
+
+        _relogio.Advance(TimeSpan.FromMinutes(10));
+        agenda.IniciarCiclo();
+        Assert.False(agenda.Elegivel("h1", "a.txt"));
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+        _relogio.Advance(TimeSpan.FromMinutes(50));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+    }
+
+    [Fact]
+    public void T114_apos_resposta_sem_prova_do_token_a_mesma_entrega_volta_a_ser_a_sonda()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+
+        agenda.RegistrarRecusa("h1", "a.txt");
+        agenda.ManterSuspensao(espera: null);
+
+        // No intervalo seguinte, a primeira pendente (a mesma) é consultada primeiro e volta a ser a sonda.
+        _relogio.Advance(TimeSpan.FromMinutes(60));
+        agenda.IniciarCiclo();
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+        Assert.True(agenda.EhSonda("h1", "a.txt"));
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+    }
+
+    [Fact]
+    public void T103_manter_suspensao_sem_fila_suspensa_nao_suspende()
+    {
+        var agenda = Criar();
+
+        agenda.ManterSuspensao(TimeSpan.FromMinutes(2));
+
+        Assert.False(agenda.DependenciaSuspensa);
+        Assert.True(agenda.Elegivel("h1", "a.txt"));
+    }
+
+    [Fact]
+    public void T080_novo_ciclo_nao_libera_a_fila_antes_do_intervalo()
+    {
+        var agenda = Criar();
+        agenda.SuspenderDependencia();
+        _relogio.Advance(TimeSpan.FromMinutes(30));
+
+        agenda.IniciarCiclo();
+
+        Assert.False(agenda.Elegivel("h1", "a.txt"));
+        Assert.False(agenda.Elegivel("h2", "b.txt"));
+    }
 }

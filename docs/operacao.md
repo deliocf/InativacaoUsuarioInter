@@ -60,7 +60,7 @@ O contrato completo está em [contracts/configuracao.md](../specs/001-inativacao
 | `Settings:IntervalSeconds` | 10–21600 | 10–21600 |
 | `SharePointFolder:FolderPathInter` | obrigatória | — |
 | `SharePointFolder:FolderPathCondominio` | não usada (se existir, é ignorada) | obrigatória (raiz própria) |
-| `APICondominio:BaseUrl` | obrigatória; URL absoluta `https` da APICondominio | ignorada |
+| `APICondominio:BaseUrl` | obrigatória; URL absoluta `https` da APICondominio, sem credenciais, consulta ou fragmento. Endereço: só a base (ex.: `https://host` ou `https://host/APICondominio`) → o Inter acrescenta `/api/arquivos` uma única vez; endereço completo terminado em `/api/arquivos` → usado como está. A sonda de saúde usa o mesmo prefixo + `/saude` (ex.: `https://host/APICondominio/api/arquivos` → `https://host/APICondominio/saude`) | ignorada |
 | `APICondominio:Token` | obrigatória; mesmo valor de `Autenticacao:TokenAcesso` da APICondominio | ignorada |
 | `APICondominio:IntervaloReenvioDefinitivoMinutos` | opcional, padrão `60` (5–1440) | ignorada |
 | `APICondominio:EsperaPadrao429Minutos` | opcional, padrão `15` (1–1440); usada quando o 429 vem sem `Retry-After` | ignorada |
@@ -115,7 +115,7 @@ Os arquivos de `Fail/` têm o mesmo nome e formato do original e servem para cor
 
 O arquivo `<DiretorioEstado>/saude.json` é regravado na partida e no início e fim de cada ciclo. O contrato está em [contracts/saude.md](../specs/001-inativacao-usuarios-waccess/contracts/saude.md).
 
-- **Readiness**: a cada ciclo o serviço testa o WAccess (`SELECT 1`) e, no Inter, a APICondominio (`GET <APICondominio:BaseUrl>/saude`; 200 = disponível), mesmo sem arquivos a processar.
+- **Readiness**: a cada ciclo o serviço testa o WAccess (`SELECT 1`) e, no Inter, a APICondominio (`GET <prefixo>/saude`, com o prefixo da regra de `APICondominio:BaseUrl` da seção 3; 200 = disponível), mesmo sem arquivos a processar.
 - **Nome da dependência de entrega**: no `saude.json` a chave continua `dependencias.replicacao` (contrato v1 inalterado; `NaoAplicavel` no Condomínio). No circuit breaker, nas métricas (rótulo `dependencia`) e nos logs, o identificador é `api-condominio` (antes `pasta-replicacao`).
 - **`backlog.arquivoEntradaMaisAntigoDesde`** e a métrica `idade_arquivo_entrada_mais_antigo_s` mostram há quanto tempo o arquivo mais antigo está parado em `Input`, inclusive os travados por outro processo.
 - **Liveness**: considere o serviço parado se `agora > proximoCicloPrevisto + 2 × intervaloSegundos + 300 s`.
@@ -207,10 +207,11 @@ A especificação está em [specs/003-api-condominio](../specs/003-api-condomini
 | 429 | Espera o tempo do `Retry-After`; sem o cabeçalho, `APICondominio:EsperaPadrao429Minutos` (15 min) | `Adiada429` |
 | 400 ou 413 | Esse arquivo só é tentado de novo depois de `APICondominio:IntervaloReenvioDefinitivoMinutos` (60 min); os demais seguem | `Recusada400` / `Recusada413` |
 | Conteúdo do arquivo não é UTF-8 válido (detectado no Inter, sem envio) | Mesmo intervalo de 60 min para esse arquivo | `ConteudoInvalido` |
-| 401 | Suspende a fila **inteira** por `IntervaloReenvioDefinitivoMinutos`; depois tenta 1 entrega como sonda; se ela for aceita, as demais seguem no mesmo ciclo | `Recusada401` |
-| 5xx (inclusive 503), timeout, conexão recusada ou cortada, erro de certificado | Falha transitória: novas tentativas com jitter no ciclo (pipeline `api-condominio`, `Resiliencia:Replicacao`); o circuit breaker pode abrir; nova tentativa no próximo ciclo | `Http<código>` (ex.: `Http503`), `Timeout`, `Conexao` |
+| 401 | Suspende a fila **inteira** por `IntervaloReenvioDefinitivoMinutos`; depois tenta 1 entrega como sonda. Se a resposta provar que o token foi aceito (201/200, 409, ou 400/413 de validação do arquivo), as demais seguem no mesmo ciclo. Respostas que não provam o token mantêm a fila suspensa, sem outra sonda no ciclo: 429 (até o `Retry-After`), 400 `FORMULARIO_INVALIDO`/`HTTPS_OBRIGATORIO` ou sem código, 3xx/403/404/405 e falhas transitórias (mais 60 min). Conteúdo inválido não chega a testar o token: a próxima entrega assume como sonda | `Recusada401` |
+| 5xx (inclusive 503), 408, timeout, conexão recusada ou cortada, erro de certificado | Falha transitória: novas tentativas com jitter no ciclo (pipeline `api-condominio`, `Resiliencia:Replicacao`); o circuit breaker pode abrir; nova tentativa no próximo ciclo | `Http<código>` (ex.: `Http503`), `Timeout` (inclusive 408), `Conexao` |
+| Outro código não previsto (3xx, 403, 404, 405...) | Tratado como recusa definitiva desse arquivo: nova tentativa depois de `APICondominio:IntervaloReenvioDefinitivoMinutos`; os demais seguem | `Recusada<código>` (ex.: `Recusada404`) |
 
-- Reiniciar o serviço do Inter zera essa agenda: toda pendência é tentada no primeiro ciclo. Use isso depois de corrigir o token, por exemplo.
+- Reiniciar o serviço do Inter zera essa agenda: toda pendência é tentada no primeiro ciclo. Depois de corrigir o token na API não é necessário (a sonda seguinte libera a fila), mas antecipa a entrega; depois de corrigir o token no próprio Inter, o reinício é obrigatório para ler a configuração.
 - Nenhuma resposta tira o arquivo de `Output` sem entrega confirmada, e nenhuma refaz a inativação ou a auditoria.
 - `ultima_falha` fica no diário (`estado.db`, tabela `entrega`), junto com o número de tentativas. O log técnico de cada tentativa traz o nome do arquivo, a situação, a tentativa, o código HTTP e a `correlacao` devolvida pela API, nunca o token ou o conteúdo.
 
@@ -218,9 +219,10 @@ A especificação está em [specs/003-api-condominio](../specs/003-api-condomini
 
 | Valor | Onde olhar |
 | --- | --- |
-| `Recusada401` | `APICondominio:Token` (Inter) diferente de `Autenticacao:TokenAcesso` (API). Corrija e reinicie o serviço do Inter |
+| `Recusada401` | `APICondominio:Token` (Inter) diferente de `Autenticacao:TokenAcesso` (API). Se o valor errado é o da API, corrija-o lá: a fila é entregue na sonda seguinte, sem reiniciar o Inter. Se é o do Inter, corrija `APICondominio:Token` e reinicie o serviço (a configuração é lida na partida); o reinício também zera a agenda e antecipa a entrega |
 | `Adiada429` | A origem do Inter foi bloqueada na API por tokens errados (5 em 15 min). Confira o token e, se houver proxy à frente do IIS, `Rede:ProxiesConfiaveis` da API |
 | `Recusada400` / `Recusada413` | A API recusou o nome ou o tamanho. Procure o arquivo em `log_recebimento.log` (`resultado=INVALIDO` ou `GRANDE_DEMAIS`) |
+| `Recusada404`, `Recusada403`, `Recusada3xx` etc. | A requisição não chegou ao recebimento da API: em geral `APICondominio:BaseUrl` errado (caminho, site ou proxy). Confira o endereço e a regra da seção 3 |
 | `ConteudoInvalido` | O arquivo em `Output` não está em UTF-8 válido. É raro, porque a entrada do Inter já exige UTF-8: confira se o arquivo foi alterado em `Output` |
 | `DestinoOcupado` | O Condomínio ainda não consumiu o arquivo anterior de mesmo nome. Confira se o serviço do Condomínio está rodando |
 | `Http503` | A API não consegue gravar em `InputFolder:Path` ou está sobrecarregada. Veja **Estado do serviço** (`/saude/detalhe`) na interface web |

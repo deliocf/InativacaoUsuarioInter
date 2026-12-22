@@ -32,8 +32,23 @@ public sealed class ArmazenamentoOptions
     /// <summary>Vazio = <c>%ProgramData%\APICondominio</c>.</summary>
     public string? DiretorioDados { get; set; }
 
-    /// <summary><c>PRAGMA busy_timeout</c> da base de usuários (data-model §1.2).</summary>
+    /// <summary>Prazo de cada acesso à base de usuários, bloqueada (T128) ou num volume parado (T134); data-model §1.2.</summary>
     public int SqliteBusyTimeoutMs { get; set; } = 5000;
+
+    /// <summary>Prazo da preparação da base na partida: espera por outra partida, migrações e usuário inicial (T127).</summary>
+    public int TimeoutMigracaoSegundos { get; set; } = 60;
+
+    /// <summary>Prazo de uma linha de auditoria, somando a espera na fila e a gravação (T129).</summary>
+    public int TimeoutAuditoriaSegundos { get; set; } = 5;
+
+    /// <summary>Máximo de linhas de auditoria esperando a gravação em andamento (T129, Princípio VI).</summary>
+    public int FilaMaximaAuditoria { get; set; } = 1024;
+
+    /// <summary>Máximo de acessos simultâneos à base de usuários, inclusive os presos num volume parado (T134, Princípio VI).</summary>
+    public int MaxAcessosBase { get; set; } = 16;
+
+    /// <summary>Máximo de acessos à base esperando uma vaga (T134).</summary>
+    public int FilaMaximaBase { get; set; } = 256;
 
     public static string DiretorioPadrao => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "APICondominio");
@@ -64,6 +79,12 @@ public sealed class RecebimentoOptions
     public int IdadeMinimaTemporarioMinutos { get; set; } = 60;
 
     public int RetryAfterSobrecargaSegundos { get; set; } = 5;
+
+    /// <summary>
+    /// Prazo da espera por uma vaga e, em separado, da leitura do corpo da requisição (T123); esgotado, 503
+    /// <c>SOBRECARGA</c>. Menor que o timeout de envio do Inter (30 s), para que a resposta chegue a ele.
+    /// </summary>
+    public int TimeoutRecepcaoSegundos { get; set; } = 20;
 
     /// <summary>Margem para os outros campos e o envelope multipart (research R-05).</summary>
     public const long MargemFormulario = 65_536;
@@ -139,6 +160,27 @@ public sealed class ResilienciaDestinoOptions
     public int TimeoutOperacaoSegundos { get; set; } = 30;
 
     public CircuitoOptions Circuito { get; set; } = new();
+}
+
+/// <summary>Seção <c>Saude</c>: verificações de saúde do destino (research R-12, T118).</summary>
+public sealed class SaudeOptions
+{
+    public const string Secao = "Saude";
+
+    /// <summary>Prazo da consulta a <c>InputFolder:Path</c>; esgotado, o destino é informado como indisponível.</summary>
+    public int TimeoutSegundos { get; set; } = 5;
+}
+
+/// <summary>Seção <c>Desligamento</c>: parada graciosa (constituição, Restrições Técnicas; T132).</summary>
+public sealed class DesligamentoOptions
+{
+    public const string Secao = "Desligamento";
+
+    /// <summary>
+    /// Prazo para concluir as requisições em andamento quando a aplicação para; o que passar dele é abandonado. No IIS, o
+    /// <c>shutdownTimeLimit</c> do <c>web.config</c> precisa ser maior, senão o módulo encerra o processo antes.
+    /// </summary>
+    public int TimeoutSegundos { get; set; } = 60;
 }
 
 /// <summary>Seção <c>Telemetria</c>: vazio = sem exportação (a instrumentação existe sempre).</summary>

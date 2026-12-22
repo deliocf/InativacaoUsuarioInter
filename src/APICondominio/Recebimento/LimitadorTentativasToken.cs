@@ -6,6 +6,22 @@ using Microsoft.Extensions.Options;
 
 namespace APICondominio.Recebimento;
 
+/// <summary>Desfecho de uma tentativa de token (<see cref="LimitadorTentativasToken.Tentar"/>).</summary>
+internal enum TentativaToken
+{
+    /// <summary>Token correto e origem livre.</summary>
+    Aceita,
+
+    /// <summary>Token incorreto; a falha contou para a origem.</summary>
+    Recusada,
+
+    /// <summary>Token incorreto; esta falha iniciou o bloqueio da origem.</summary>
+    RecusadaComBloqueio,
+
+    /// <summary>Origem bloqueada: o token não foi conferido.</summary>
+    OrigemBloqueada,
+}
+
 /// <summary>
 /// Limite de tentativas com token inválido por origem (FR-002a, research R-08), em memória: na falha número
 /// <c>Protecao:TentativasTokenInvalido</c> dentro de <c>Protecao:JanelaMinutos</c>, a origem fica bloqueada por
@@ -71,8 +87,33 @@ internal sealed partial class LimitadorTentativasToken(
         }
     }
 
-    /// <summary>Registra uma falha de token da origem; pode iniciar o bloqueio.</summary>
-    public void RegistrarFalha(string ip)
+    /// <summary>
+    /// Uma tentativa de token, atômica por origem (FR-002a, T119): confere o bloqueio, valida o token e registra a falha sob a
+    /// mesma trava. Requisições simultâneas, mesmo as abertas antes do bloqueio, nunca passam de
+    /// <c>Protecao:TentativasTokenInvalido</c> validações com falha; depois disso o token nem é conferido. A validação é um
+    /// SHA-256 curto, sem E/S, então a trava é rápida.
+    /// </summary>
+    public TentativaToken Tentar(string ip, Func<bool> tokenValido, out TimeSpan restante)
+    {
+        ArgumentNullException.ThrowIfNull(tokenValido);
+        lock (_trava)
+        {
+            if (EstaBloqueada(ip, out restante))
+            {
+                return TentativaToken.OrigemBloqueada;
+            }
+
+            if (tokenValido())
+            {
+                return TentativaToken.Aceita;
+            }
+
+            return RegistrarFalha(ip) ? TentativaToken.RecusadaComBloqueio : TentativaToken.Recusada;
+        }
+    }
+
+    /// <summary>Registra uma falha de token da origem; pode iniciar o bloqueio (devolve <c>true</c> quando inicia).</summary>
+    public bool RegistrarFalha(string ip)
     {
         var agora = relogio.GetUtcNow();
         lock (_trava)
@@ -83,7 +124,7 @@ internal sealed partial class LimitadorTentativasToken(
                 if (_origens.Count >= opcoes.Value.MaxOrigensMonitoradas && !LiberarEspaco(agora))
                 {
                     LogTetoAtingido(logger, opcoes.Value.MaxOrigensMonitoradas);
-                    return;
+                    return false;
                 }
 
                 origem = new Origem();
@@ -93,7 +134,7 @@ internal sealed partial class LimitadorTentativasToken(
             origem.UltimaAtividade = agora;
             if (origem.BloqueadaAte is { } ate && ate > agora)
             {
-                return;
+                return false;
             }
 
             if (origem.BloqueadaAte is not null)
@@ -114,7 +155,10 @@ internal sealed partial class LimitadorTentativasToken(
                 _bloqueadas++;
                 Instrumentacao.DefinirOrigensBloqueadas(_bloqueadas);
                 LogBloqueioIniciado(logger, Hash(ip), opcoes.Value.BloqueioMinutos);
+                return true;
             }
+
+            return false;
         }
     }
 

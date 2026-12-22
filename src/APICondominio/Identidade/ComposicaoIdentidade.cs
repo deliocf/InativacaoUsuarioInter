@@ -1,5 +1,7 @@
 using APICondominio.Configuracao;
+using APICondominio.Recebimento;
 using APICondominio.Saude;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
@@ -23,15 +25,18 @@ internal static class ComposicaoIdentidade
         servicos.AddDbContext<ContextoIdentidade>((sp, opcoes) =>
         {
             var armazenamento = sp.GetRequiredService<IOptions<ArmazenamentoOptions>>().Value;
-            ContextoIdentidade.Configurar(opcoes, armazenamento.CaminhoBase, armazenamento.SqliteBusyTimeoutMs);
+            ContextoIdentidade.Configurar(opcoes, armazenamento.CaminhoBase, armazenamento.SqliteBusyTimeoutMs, sp.GetRequiredService<IPontoFalhaApi>());
         });
 
+        servicos.AddSingleton<AcessoBase>();
         servicos.AddIdentity<Usuario, IdentityRole>()
             .AddEntityFrameworkStores<ContextoIdentidade>()
+            .AddUserStore<RepositorioUsuarios>()
             .AddClaimsPrincipalFactory<FabricaClaims>()
             .AddPasswordValidator<ValidadorSenhaInicial>()
             .AddErrorDescriber<DescritorErrosPortugues>()
             .AddDefaultTokenProviders();
+        servicos.AddScoped<IAuthenticationService, AutenticacaoNaPaginaErro>();
 
         // Política de senha e bloqueio de login (Senha:*): 5 falhas → 15 min, por padrão.
         servicos.AddOptions<IdentityOptions>().Configure<IOptions<SenhaOptions>>((o, s) =>

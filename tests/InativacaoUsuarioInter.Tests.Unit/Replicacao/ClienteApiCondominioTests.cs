@@ -25,6 +25,10 @@ public sealed class ClienteApiCondominioTests
     [InlineData(HttpStatusCode.BadRequest, TipoResultadoEnvio.Recusada)]
     [InlineData(HttpStatusCode.Unauthorized, TipoResultadoEnvio.Recusada)]
     [InlineData(HttpStatusCode.RequestEntityTooLarge, TipoResultadoEnvio.Recusada)]
+    [InlineData(HttpStatusCode.Forbidden, TipoResultadoEnvio.Recusada)]
+    [InlineData(HttpStatusCode.NotFound, TipoResultadoEnvio.Recusada)]
+    [InlineData(HttpStatusCode.MethodNotAllowed, TipoResultadoEnvio.Recusada)]
+    [InlineData(HttpStatusCode.Moved, TipoResultadoEnvio.Recusada)]
     public async Task Cada_resposta_tem_o_tipo_do_contrato(HttpStatusCode status, TipoResultadoEnvio tipo)
     {
         var handler = new HandlerTeste(_ => Resposta(status));
@@ -50,6 +54,59 @@ public sealed class ClienteApiCondominioTests
 
         Assert.Equal((int)status, excecao.StatusCode);
         Assert.Equal($"Http{(int)status}", excecao.UltimaFalha);
+    }
+
+    [Fact]
+    public async Task T091_erro_408_eh_timeout_transitorio()
+    {
+        var handler = new HandlerTeste(_ => Resposta(HttpStatusCode.RequestTimeout));
+
+        var excecao = await Assert.ThrowsAsync<ApiCondominioTransitoriaException>(
+            () => Criar(handler).EnviarAsync("a.txt", Encoding.UTF8.GetBytes("x"), TestContext.Current.CancellationToken));
+
+        Assert.Equal(408, excecao.StatusCode);
+        Assert.Equal("Timeout", excecao.UltimaFalha);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "CAMPO_AUSENTE")]
+    [InlineData(HttpStatusCode.BadRequest, "NOME_INVALIDO")]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge, "LIMITE_EXCEDIDO")]
+    [InlineData(HttpStatusCode.BadRequest, null)]
+    public async Task T103_expoe_o_codigo_da_resposta(HttpStatusCode status, string? codigo)
+    {
+        var handler = new HandlerTeste(_ => Resposta(status, codigo));
+
+        var resultado = await Criar(handler).EnviarAsync("a.txt", Encoding.UTF8.GetBytes("x"), TestContext.Current.CancellationToken);
+
+        Assert.Equal(codigo, resultado.Codigo);
+        Assert.Equal("c0ffee", resultado.Correlacao);
+    }
+
+    [Theory]
+    [InlineData(TipoResultadoEnvio.Entregue, 201, null, true)]
+    [InlineData(TipoResultadoEnvio.Entregue, 200, null, true)]
+    [InlineData(TipoResultadoEnvio.DestinoOcupado, 409, "CONFLITO", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "CAMPO_AUSENTE", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "DADOS_VAZIOS", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "NOME_INVALIDO", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "EXTENSAO_NAO_ACEITA", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 413, "LIMITE_EXCEDIDO", true)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "FORMULARIO_INVALIDO", false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, "HTTPS_OBRIGATORIO", false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 400, null, false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 413, null, false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 401, "TOKEN_INVALIDO", false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 403, null, false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 404, "CAMPO_AUSENTE", false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 405, null, false)]
+    [InlineData(TipoResultadoEnvio.Recusada, 301, null, false)]
+    [InlineData(TipoResultadoEnvio.Adiada, 429, "ORIGEM_BLOQUEADA", false)]
+    [InlineData(TipoResultadoEnvio.ConteudoInvalido, null, null, false)]
+    public void T103_so_respostas_posteriores_a_checagem_do_token_provam_que_ele_foi_aceito(
+        TipoResultadoEnvio tipo, int? codigoHttp, string? codigo, bool aceito)
+    {
+        Assert.Equal(aceito, ClienteApiCondominio.TokenAceito(new ResultadoEnvio(tipo, codigoHttp, null, null, codigo)));
     }
 
     [Fact]
@@ -181,10 +238,13 @@ public sealed class ClienteApiCondominioTests
         Resiliencia = new ResilienciaOptions(),
     };
 
-    private static HttpResponseMessage Resposta(HttpStatusCode status) => new(status)
+    private static HttpResponseMessage Resposta(HttpStatusCode status, string? codigo = null) => new(status)
     {
         Content = new StringContent(
-            """{"resultado":"X","codigo":null,"arquivo":null,"mensagem":"m","correlacao":"c0ffee"}""", Encoding.UTF8, "application/json"),
+            "{\"resultado\":\"X\",\"codigo\":" + (codigo is null ? "null" : "\"" + codigo + "\"")
+            + ",\"arquivo\":null,\"mensagem\":\"m\",\"correlacao\":\"c0ffee\"}",
+            Encoding.UTF8,
+            "application/json"),
     };
 
     private ClienteApiCondominio Criar(HandlerTeste handler, int esperaPadrao429 = 15) => new(

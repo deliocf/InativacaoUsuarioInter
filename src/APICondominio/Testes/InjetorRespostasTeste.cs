@@ -108,8 +108,15 @@ internal sealed class InjetorRespostasTeste : IInjetorRespostasTeste
         // Lê o formulário (fica em cache para o endpoint) só para registrar os nomes dos campos enviados.
         if (contexto.Request.HasFormContentType && contexto.Request.ContentLength is <= 2 * 1024 * 1024)
         {
-            var formulario = await contexto.Request.ReadFormAsync(contexto.RequestAborted);
-            _campos.Enqueue([.. formulario.Keys.Order(StringComparer.Ordinal)]);
+            try
+            {
+                var formulario = await contexto.Request.ReadFormAsync(contexto.RequestAborted);
+                _campos.Enqueue([.. formulario.Keys.Order(StringComparer.Ordinal)]);
+            }
+            catch (Exception excecao) when (excecao is InvalidDataException or BadHttpRequestException or IOException)
+            {
+                // Formulário inválido: a falha fica em cache no FormFeature e o endpoint responde conforme o contrato.
+            }
         }
 
         var atraso = AtrasoAposGravacao;

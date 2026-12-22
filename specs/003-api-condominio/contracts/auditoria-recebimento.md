@@ -24,6 +24,12 @@ Uma linha por tentativa de recebimento (integração ou upload), UTF-8 sem BOM, 
 | `sha256=` | 64 hex minúsculos do conteúdo gravado ou comparado; `-` quando não calculado |
 | `resultado=` | `CRIADO` \| `IDENTICO` \| `CONFLITO` \| `INVALIDO` \| `NAO_AUTORIZADO` \| `BLOQUEADO` \| `GRANDE_DEMAIS` \| `FALHA` \| `INDISPONIVEL` |
 
+Linhas além das respostas comuns:
+
+- **Início de bloqueio**: quando a 5ª falha de token da origem inicia o bloqueio, logo depois da linha `NAO_AUTORIZADO` dessa requisição vem uma linha `arquivo=- | sha256=- | resultado=BLOQUEADO` com o IP da origem (FR-002a, R-08). As requisições recebidas durante o bloqueio também geram linhas `BLOQUEADO`; nas que já estavam abertas quando ele começou, o formulário foi lido e a linha traz o nome enviado em `arquivo=` (T119).
+- **Corpo lento ou espera por vaga além do prazo** (`Recebimento:TimeoutRecepcaoSegundos`, T123): uma linha `resultado=INDISPONIVEL`, com `arquivo=-`, porque o formulário não chegou a ser lido.
+- **Tentativa interrompida**: requisição abortada pelo cliente ou falha inesperada no recebimento (inclusive conexão derrubada durante a leitura e erro de disco do servidor, T121) gera, em melhor esforço, uma linha `resultado=FALHA` (com `arquivo=-` se o nome ainda não era conhecido); a resposta continua 500 `ERRO_INTERNO` quando ainda pode ser enviada (FR-031).
+
 Exemplos (fictícios):
 
 ```text
@@ -37,6 +43,8 @@ Exemplos (fictícios):
 - Somente acréscimo; a aplicação nunca trunca, reescreve ou rotaciona o arquivo.
 - Nunca contém token, senha ou conteúdo de arquivo.
 - Recebimento aceito (`CRIADO`/`IDENTICO`): a linha é gravada e descarregada **antes** da resposta; falha → resposta 500 `AUDITORIA_INDISPONIVEL` (o reenvio gera `IDENTICO`).
+- A fila tem teto (`Armazenamento:FilaMaximaAuditoria`) e cada linha tem prazo (`Armazenamento:TimeoutAuditoriaSegundos`). Fila cheia ou prazo esgotado conta como falha de gravação (T129).
+- Quem desiste na fila não grava nada. Uma gravação já iniciada nunca é interrompida: se o disco voltar, a linha sai inteira, mesmo que a resposta já tenha sido 500. Por isso um arquivo pode ter a linha `CRIADO` de um envio respondido com 500 e, depois, a `IDENTICO` do reenvio.
 - Recusas: a linha é gravada com o melhor esforço; falha ao gravá-la vai para o log técnico e não altera a resposta da recusa.
 - Linhas nunca se misturam (um escritor por processo, uma gravação por linha; pool sem sobreposição — R-01).
 - Independente de `database.db`: a restauração da base não afeta a auditoria.

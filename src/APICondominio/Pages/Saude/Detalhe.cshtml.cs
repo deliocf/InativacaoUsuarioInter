@@ -10,7 +10,8 @@ namespace APICondominio.Pages.Saude;
 /// <c>/saude/detalhe</c> (T066): estado do destino, da base de usuários, da auditoria e do circuito <c>destino</c>. Só
 /// autenticado e sem troca pendente; o <c>GET /saude</c> anônimo não mostra detalhes (research R-12).
 /// </summary>
-internal sealed class DetalheModel(VerificadorSaude verificador, VerificacaoBaseUsuarios baseUsuarios, PipelineDestino pipeline) : PageModel
+internal sealed class DetalheModel(
+    VerificadorDados dados, VerificadorDestino destino, VerificacaoBaseUsuarios baseUsuarios, PipelineDestino pipeline) : PageModel
 {
     public bool Destino { get; private set; }
 
@@ -24,9 +25,14 @@ internal sealed class DetalheModel(VerificadorSaude verificador, VerificacaoBase
 
     public async Task OnGetAsync(CancellationToken cancelamento)
     {
-        Destino = verificador.DestinoGravavel();
-        Auditoria = verificador.AuditoriaDisponivel();
-        BaseUsuarios = await baseUsuarios.DisponivelAsync(cancelamento);
+        // Juntas, para que a página caiba num único prazo quando mais de um volume está parado (T133).
+        var gravavel = destino.GravavelAsync(cancelamento);
+        var auditoria = dados.AuditoriaExisteAsync(cancelamento);
+        var consulta = baseUsuarios.DisponivelAsync(cancelamento);
+        await Task.WhenAll(gravavel, auditoria, consulta);
+        Destino = await gravavel;
+        Auditoria = await auditoria;
+        BaseUsuarios = await consulta;
         Circuito = pipeline.EstadoCircuito switch
         {
             CircuitState.Closed => "Fechado",
